@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -36,7 +37,14 @@ from PySide6.QtWidgets import (
 
 from .archive_inspector import inspect_archive
 from .deb_converter import inspect_deb
-from .installers import InstallError, execute_install, update_installed_app
+from .installers import (
+    InstallError,
+    can_uninstall_app,
+    describe_uninstall_action,
+    execute_install,
+    uninstall_installed_app,
+    update_installed_app,
+)
 from .menu_manager import (
     MENU_CATEGORY_CHOICES,
     ensure_menu_entry,
@@ -309,6 +317,28 @@ class UpdateAppWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class UninstallAppWorker(QThread):
+    log_line = Signal(str)
+    succeeded = Signal(str, object)  # message, uninstalled InstalledApp
+    failed = Signal(str)
+
+    def __init__(self, app: InstalledApp) -> None:
+        super().__init__()
+        self.app = app
+
+    def run(self) -> None:
+        try:
+            uninstall_installed_app(
+                app=self.app,
+                on_log=self.log_line.emit,
+            )
+            msg = f"Uninstalled {self.app.name} successfully!"
+            send_desktop_toast("Fedora App Finder: Uninstalled", msg)
+            self.succeeded.emit(msg, self.app)
+        except (InstallError, Exception) as exc:
+            self.failed.emit(str(exc))
+
+
 class FedoraAppFinderWindow(QMainWindow):
     def __init__(
         self,
@@ -339,6 +369,8 @@ class FedoraAppFinderWindow(QMainWindow):
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._single_update_check_worker: Optional[SingleAppUpdateCheckWorker] = None
         self._update_app_worker: Optional[UpdateAppWorker] = None
+        self._uninstall_worker: Optional[UninstallAppWorker] = None
+        self._is_busy = False
 
         self._build_ui()
 
@@ -614,6 +646,17 @@ class FedoraAppFinderWindow(QMainWindow):
         self.install_btn.clicked.connect(self.on_primary_action)
         btn_row.addWidget(self.install_btn, stretch=1)
 
+        self.search_uninstall_btn = QPushButton("Uninstall")
+        self.search_uninstall_btn.setMinimumHeight(38)
+        self.search_uninstall_btn.setVisible(False)
+        self.search_uninstall_btn.setStyleSheet(
+            "QPushButton:enabled { color: #ffffff; background-color: #c62828; border: 1px solid #8e0000; "
+            "border-radius: 4px; padding: 6px 12px; font-weight: bold; }"
+            "QPushButton:enabled:hover { background-color: #b71c1c; }"
+        )
+        self.search_uninstall_btn.clicked.connect(self.on_uninstall_from_search)
+        btn_row.addWidget(self.search_uninstall_btn)
+
         self.secondary_btn = QPushButton("Open Link")
         self.secondary_btn.setMinimumHeight(38)
         self.secondary_btn.setVisible(False)
@@ -677,6 +720,8 @@ class FedoraAppFinderWindow(QMainWindow):
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.installed_tree.currentItemChanged.connect(self.on_installed_selected)
+        self.installed_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.installed_tree.customContextMenuRequested.connect(self.on_installed_context_menu)
         splitter.addWidget(self.installed_tree)
 
         # Right: Installed App Actions
@@ -759,7 +804,7 @@ class FedoraAppFinderWindow(QMainWindow):
 
         p_layout.addWidget(inst_menu_box)
 
-        # Launch & Forget buttons
+        # Launch, Uninstall & Forget buttons
         misc_row = QHBoxLayout()
         self.launch_app_btn = QPushButton("Launch App")
         self.launch_app_btn.setMinimumHeight(34)
@@ -770,9 +815,22 @@ class FedoraAppFinderWindow(QMainWindow):
         self.forget_app_btn = QPushButton("Remove from List")
         self.forget_app_btn.setMinimumHeight(34)
         self.forget_app_btn.setEnabled(False)
+        self.forget_app_btn.setToolTip("Remove from Fedora App Finder's list without uninstalling the application")
         self.forget_app_btn.clicked.connect(self.on_forget_selected)
         misc_row.addWidget(self.forget_app_btn)
         p_layout.addLayout(misc_row)
+
+        self.uninstall_app_btn = QPushButton("Uninstall Application")
+        self.uninstall_app_btn.setMinimumHeight(36)
+        self.uninstall_app_btn.setEnabled(False)
+        self.uninstall_app_btn.setToolTip("Uninstall this application from Fedora and remove it from the list")
+        self.uninstall_app_btn.setStyleSheet(
+            "QPushButton:enabled { color: #ffffff; background-color: #c62828; border: 1px solid #8e0000; "
+            "border-radius: 4px; padding: 6px 12px; font-weight: bold; }"
+            "QPushButton:enabled:hover { background-color: #b71c1c; }"
+        )
+        self.uninstall_app_btn.clicked.connect(self.on_uninstall_selected)
+        p_layout.addWidget(self.uninstall_app_btn)
 
         p_layout.addStretch(1)
 
@@ -796,23 +854,52 @@ class FedoraAppFinderWindow(QMainWindow):
         sb = self.log_view.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def _can_remove_menu_for_app(self, app: Optional[InstalledApp]) -> bool:
+        if not app or not app.desktop_entry_path:
+            return False
+        try:
+            return Path(app.desktop_entry_path).parent.resolve() == (Path.home() / ".local/share/applications").resolve()
+        except OSError:
+            return False
+
+    def _refresh_search_uninstall_state(self) -> None:
+        matched = self.registry.find_matching_app(self.current_result) if self.current_result else None
+        if matched and can_uninstall_app(matched):
+            self.search_uninstall_btn.setVisible(True)
+            self.search_uninstall_btn.setEnabled(not self._is_busy)
+            self.search_uninstall_btn.setToolTip(f"Uninstall {matched.name} (currently installed)")
+        else:
+            self.search_uninstall_btn.setVisible(False)
+            self.search_uninstall_btn.setEnabled(False)
+
     def set_busy(self, busy: bool, status: str = "") -> None:
+        self._is_busy = busy
         self.search_btn.setEnabled(not busy)
         self.downloads_btn.setEnabled(not busy)
         self.check_updates_btn.setEnabled(not busy)
+        self.discover_btn.setEnabled(not busy)
         self.install_btn.setEnabled((not busy) and (self.current_result is not None))
         self.download_latest_btn.setEnabled((not busy) and (self._current_local_online_probe is not None))
-        self.update_one_btn.setEnabled((not busy) and (self.current_installed is not None))
+        self._refresh_search_uninstall_state()
+        has_inst = self.current_installed is not None
+        self.update_one_btn.setEnabled((not busy) and has_inst)
         self.set_source_btn.setEnabled(
             (not busy)
-            and (self.current_installed is not None)
+            and has_inst
             and (
-                self.current_installed.kind
+                self.current_installed.kind  # type: ignore[union-attr]
                 not in (ArtifactKind.SNAP.value, ArtifactKind.DNF_PACKAGE.value, ArtifactKind.FLATPAK.value)
             )
         )
         has_updates = any(a.update_available for a in self.installed_apps)
         self.update_all_btn.setEnabled((not busy) and has_updates)
+        self.add_menu_entry_btn.setEnabled((not busy) and has_inst)
+        self.remove_menu_entry_btn.setEnabled((not busy) and self._can_remove_menu_for_app(self.current_installed))
+        self.launch_app_btn.setEnabled((not busy) and has_inst)
+        self.forget_app_btn.setEnabled((not busy) and has_inst)
+        self.uninstall_app_btn.setEnabled(
+            (not busy) and has_inst and can_uninstall_app(self.current_installed)  # type: ignore[arg-type]
+        )
         if status:
             self.status_label.setText(status)
         self.progress_bar.setVisible(busy)
@@ -868,6 +955,7 @@ class FedoraAppFinderWindow(QMainWindow):
         self.results_tree.clear()
         self.current_result = None
         self.install_btn.setEnabled(False)
+        self._refresh_search_uninstall_state()
         for idx, res in enumerate(results):
             item = QTreeWidgetItem([res.name, res.source.value, res.badge_text, res.version, res.display_size])
             item.setData(0, Qt.ItemDataRole.UserRole, idx)
@@ -882,6 +970,7 @@ class FedoraAppFinderWindow(QMainWindow):
         if current is None:
             self.current_result = None
             self.install_btn.setEnabled(False)
+            self._refresh_search_uninstall_state()
             return
         idx = current.data(0, Qt.ItemDataRole.UserRole)
         if idx is None or idx >= len(self.results):
@@ -985,7 +1074,8 @@ class FedoraAppFinderWindow(QMainWindow):
             self.secondary_btn.setVisible(False)
 
         self._update_install_button_label()
-        self.install_btn.setEnabled(not (self._install_worker and self._install_worker.isRunning()))
+        self.install_btn.setEnabled(not self._is_busy)
+        self._refresh_search_uninstall_state()
 
     def _inspect_local_archive(self, path: Path) -> None:
         self._inspect_worker = InspectArchiveWorker(path)
@@ -1406,10 +1496,19 @@ class FedoraAppFinderWindow(QMainWindow):
             self.remove_menu_entry_btn.setEnabled(False)
             self.launch_app_btn.setEnabled(False)
             self.forget_app_btn.setEnabled(False)
+            self.uninstall_app_btn.setEnabled(False)
+        self._refresh_search_uninstall_state()
 
     def on_installed_selected(self, current: Optional[QTreeWidgetItem], _prev: Optional[QTreeWidgetItem]) -> None:
         if current is None:
             self.current_installed = None
+            self.update_one_btn.setEnabled(False)
+            self.set_source_btn.setEnabled(False)
+            self.add_menu_entry_btn.setEnabled(False)
+            self.remove_menu_entry_btn.setEnabled(False)
+            self.launch_app_btn.setEnabled(False)
+            self.forget_app_btn.setEnabled(False)
+            self.uninstall_app_btn.setEnabled(False)
             return
         idx = current.data(0, Qt.ItemDataRole.UserRole)
         if idx is None or idx >= len(self.installed_apps):
@@ -1460,10 +1559,8 @@ class FedoraAppFinderWindow(QMainWindow):
             self.inst_category_combo.setCurrentIndex(0)
 
         self.add_menu_entry_btn.setText("Update Menu Entry" if app.in_menu else "Add to Fedora Menu")
-        self.add_menu_entry_btn.setEnabled(True)
-        self.remove_menu_entry_btn.setEnabled(
-            bool(app.desktop_entry_path and Path(app.desktop_entry_path).parent.resolve() == (Path.home() / ".local/share/applications").resolve())
-        )
+        self.add_menu_entry_btn.setEnabled(not self._is_busy)
+        self.remove_menu_entry_btn.setEnabled((not self._is_busy) and self._can_remove_menu_for_app(app))
 
         is_rpm_build_app = (
             app.kind in (ArtifactKind.ARCHIVE.value, ArtifactKind.DEB.value, ArtifactKind.UBUNTU_PACKAGE.value)
@@ -1474,10 +1571,13 @@ class FedoraAppFinderWindow(QMainWindow):
         else:
             self.update_one_btn.setText("Update to Latest Release")
 
-        self.update_one_btn.setEnabled(True)
-        self.set_source_btn.setEnabled(not is_native)
-        self.launch_app_btn.setEnabled(True)
-        self.forget_app_btn.setEnabled(True)
+        self.update_one_btn.setEnabled(not self._is_busy)
+        self.set_source_btn.setEnabled((not self._is_busy) and (not is_native))
+        self.launch_app_btn.setEnabled(not self._is_busy)
+        self.forget_app_btn.setEnabled(not self._is_busy)
+        can_uninst = can_uninstall_app(app)
+        self.uninstall_app_btn.setEnabled((not self._is_busy) and can_uninst)
+        self.uninstall_app_btn.setToolTip(describe_uninstall_action(app))
 
     def _check_single_app_online(self, app: InstalledApp) -> None:
         self.append_log(f"Checking online source for {app.name} ({app.version or 'unknown'})...")
@@ -1694,6 +1794,107 @@ class FedoraAppFinderWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self.registry.remove(app.app_id)
             self.refresh_installed_apps_view()
+
+    def on_uninstall_selected(self) -> None:
+        if not self.current_installed:
+            return
+        self._confirm_and_uninstall(self.current_installed)
+
+    def on_uninstall_from_search(self) -> None:
+        if not self.current_result:
+            return
+        matched = self.registry.find_matching_app(self.current_result)
+        if not matched:
+            self._refresh_search_uninstall_state()
+            return
+        self._confirm_and_uninstall(matched)
+
+    def on_installed_context_menu(self, pos) -> None:
+        item = self.installed_tree.itemAt(pos)
+        if item is None:
+            return
+        self.installed_tree.setCurrentItem(item)
+        app = self.current_installed
+        if not app:
+            return
+
+        menu = QMenu(self)
+        launch_act = menu.addAction("Launch App")
+        launch_act.setEnabled(not self._is_busy)
+        launch_act.triggered.connect(self.on_launch_selected)
+
+        update_act = menu.addAction("Update to Latest Release")
+        update_act.setEnabled(not self._is_busy)
+        update_act.triggered.connect(self.on_update_selected)
+
+        menu_label = "Update Menu Entry" if app.in_menu else "Add to Fedora Menu"
+        menu_act = menu.addAction(menu_label)
+        menu_act.setEnabled(not self._is_busy)
+        menu_act.triggered.connect(self.on_add_to_menu)
+
+        menu.addSeparator()
+
+        uninstall_act = menu.addAction("Uninstall Application...")
+        uninstall_act.setEnabled((not self._is_busy) and can_uninstall_app(app))
+        uninstall_act.triggered.connect(self.on_uninstall_selected)
+
+        forget_act = menu.addAction("Remove from List")
+        forget_act.setEnabled(not self._is_busy)
+        forget_act.triggered.connect(self.on_forget_selected)
+
+        menu.exec(self.installed_tree.viewport().mapToGlobal(pos))
+
+    def _confirm_and_uninstall(self, app: InstalledApp) -> None:
+        if (
+            (self._uninstall_worker and self._uninstall_worker.isRunning())
+            or (self._install_worker and self._install_worker.isRunning())
+            or (self._update_app_worker and self._update_app_worker.isRunning())
+        ):
+            return
+
+        if not can_uninstall_app(app):
+            QMessageBox.information(
+                self,
+                "Automatic Uninstall Unavailable",
+                describe_uninstall_action(app),
+            )
+            return
+
+        ver_str = f" ({app.version})" if app.version else ""
+        action_desc = describe_uninstall_action(app)
+        reply = QMessageBox.warning(
+            self,
+            "Confirm Uninstall",
+            f"Are you sure you want to uninstall '{app.name}'{ver_str}?\n\n"
+            f"{action_desc}\n\n"
+            "Its Fedora menu entry (if any) and entry in the Installed Apps list will also be removed.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.set_busy(True, f"Uninstalling {app.name}...")
+        self.append_log(f"--- Uninstalling {app.name} ({app.kind}) ---")
+        self._uninstall_worker = UninstallAppWorker(app)
+        self._uninstall_worker.log_line.connect(self.append_log)
+        self._uninstall_worker.succeeded.connect(self._on_uninstall_success)
+        self._uninstall_worker.failed.connect(self._on_uninstall_error)
+        self._uninstall_worker.start()
+
+    def _on_uninstall_success(self, msg: str, uninstalled: object) -> None:
+        if isinstance(uninstalled, InstalledApp):
+            self.registry.remove(uninstalled.app_id)
+        self.refresh_installed_apps_view()
+        self.set_busy(False, msg)
+        self.append_log(f"SUCCESS: {msg}")
+        self.show_in_app_toast(msg, show_updates_btn=False)
+        QMessageBox.information(self, "Uninstall Complete", msg)
+
+    def _on_uninstall_error(self, err: str) -> None:
+        self.set_busy(False, "Uninstall failed.")
+        self.append_log(f"ERROR: {err}")
+        QMessageBox.critical(self, "Uninstall Failed", err)
 
 
 def run_gui(downloads_dir: Optional[Path] = None) -> int:

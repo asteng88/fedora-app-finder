@@ -427,13 +427,19 @@ def ensure_menu_entry(
     return dest, resolved_cat
 
 
-def remove_menu_entry(desktop_path: Path, on_log: Optional[LogCallback] = None) -> bool:
+def remove_menu_entry(
+    desktop_path: Path,
+    on_log: Optional[LogCallback] = None,
+    user_apps_dir: Optional[Path] = None,
+    refresh_cache: bool = True,
+) -> bool:
     """Removes a user-level .desktop entry from ~/.local/share/applications/."""
-    user_apps = (Path.home() / ".local/share/applications").resolve()
+    user_apps = (user_apps_dir or (Path.home() / ".local/share/applications")).resolve()
     if desktop_path.is_file() and desktop_path.parent.resolve() == user_apps:
         desktop_path.unlink()
         if on_log:
             on_log(f"Removed menu entry {desktop_path}")
-        refresh_fedora_menu_caches(on_log)
+        if refresh_cache:
+            refresh_fedora_menu_caches(on_log)
         return True
     return False

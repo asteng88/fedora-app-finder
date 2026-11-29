@@ -28,8 +28,9 @@ Type any application name into the search bar to search across:
 - Normalizes missing FreeDesktop Main Categories and refreshes `kbuildsycoca6`, `update-desktop-database`, and icon caches so newly installed apps (including Snaps) appear in the Fedora KDE menu immediately without logging out.
 - **Post-install menu management**: add, recategorize, or remove menu entries anytime from the **Installed Apps** tab.
 
-### Installed Apps & Release Update Manager
+### Installed Apps, Uninstall & Release Update Manager
 - Tracks installed apps in `~/.local/share/fedora-app-finder/installed.json` and auto-discovers existing Snaps, AppImages, and `~/.local/opt` installs.
+- **One-click Uninstall**: uninstall previously installed apps directly from the **Installed Apps** tab (via the **Uninstall Application** button or right-click menu) or from matching results in **Search & Install** — supports Fedora DNF/RPM packages (including converted `.deb` and archive RPMs), Ubuntu Snaps, Flatpaks (user/system), COPR repositories, local AppImages, and `~/.local/opt` installs, while cleaning up CLI symlinks, icons, and Fedora menu entries.
 - Checks for newer releases on startup and on demand across Snapcraft, DNF, Flathub, GitHub Releases, and Arch AUR.
 - Notifies you via both **native Fedora desktop toast notifications (`notify-send`)** and an **in-app banner + per-app update badge**, with one-click **Update to Latest Release** and **Update All**.
 

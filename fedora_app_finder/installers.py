@@ -17,7 +17,12 @@ import requests
 
 from .archive_inspector import extract_asar_entry, inspect_archive, parse_github_repo_from_url, slugify
 from .deb_converter import build_rpm_from_deb, inspect_deb, install_deb_local
-from .menu_manager import ensure_menu_entry, infer_menu_category, refresh_fedora_menu_caches
+from .menu_manager import (
+    ensure_menu_entry,
+    infer_menu_category,
+    refresh_fedora_menu_caches,
+    remove_menu_entry,
+)
 from .models import ArchiveMetadata, ArtifactKind, InstallMode, InstalledApp, SearchResult, SourceType
 from .registry import _preferred_kind_for_app, check_app_update, now_iso, send_desktop_toast
 from .searchers import classify_filename, resolve_aur_upstream_downloads, resolve_ubuntu_deb_url
@@ -673,6 +678,7 @@ def execute_install(
                 on_log(f"Fedora RPM built at {rpm_path} (not installed).")
                 return None
             install_rpm_file(rpm_path, on_log)
+            package_id = deb_meta.slug
     elif result.kind == ArtifactKind.AUR_PACKAGE:
         raise InstallError("Use 'Extract Upstream Linux Download from AUR' to pull the Linux package URL for Fedora.")
     elif result.kind == ArtifactKind.WEB_PAGE:
@@ -721,6 +727,7 @@ def execute_install(
                     on_log(f"Fedora RPM built at {rpm_path} (not installed).")
                     return None
                 install_rpm_file(rpm_path, on_log)
+                package_id = deb_meta.slug
         elif result.kind == ArtifactKind.APPIMAGE:
             target, desktop_entry, resolved_cat = install_appimage(
                 local_file, on_log, add_to_menu=add_to_menu, menu_category=menu_category
@@ -729,6 +736,9 @@ def execute_install(
             slug = target.stem
         elif result.kind == ArtifactKind.FLATPAKREF:
             install_flatpakref(local_file, user_scope=(mode != InstallMode.FLATPAK_SYSTEM), on_log=on_log)
+            parsed_fp_id = _parse_flatpakref_app_id(local_file)
+            if parsed_fp_id:
+                package_id = parsed_fp_id
         elif result.kind == ArtifactKind.ARCHIVE:
             arc_meta = inspect_archive(local_file)
             slug = arc_meta.slug
@@ -750,6 +760,7 @@ def execute_install(
                     on_log(f"RPM ready at {rpm_path} (not installed).")
                     return None
                 install_rpm_file(rpm_path, on_log)
+                package_id = arc_meta.slug
         elif result.kind == ArtifactKind.SHELL_INSTALLER:
             on_log(f"Running installer script {local_file} as current user ({os.getenv('USER', 'user')})...")
             local_file.chmod(local_file.stat().st_mode | stat.S_IXUSR)
@@ -938,3 +949,398 @@ def update_installed_app(
         body=f"{app.name} is now up to date ({app.version or 'latest'}).",
     )
     return app
+
+
+def _parse_flatpakref_app_id(ref_path: Path) -> str:
+    """Extracts the Flatpak application ID (Name=...) from a .flatpakref file."""
+    try:
+        in_section = False
+        for raw_line in ref_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("["):
+                in_section = line == "[Flatpak Ref]"
+                continue
+            if in_section and line.startswith("Name="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _is_within_dir(path: Path, parent: Path) -> bool:
+    """Returns True if `path` resolves strictly inside `parent` (not equal to `parent`)."""
+    try:
+        resolved = path.resolve()
+        resolved_parent = parent.resolve()
+        return resolved != resolved_parent and resolved_parent in resolved.parents
+    except OSError:
+        return False
+
+
+def _is_local_opt_install(app: InstalledApp, home: Optional[Path] = None) -> bool:
+    base_home = home or Path.home()
+    if app.install_mode in (InstallMode.ARCHIVE_LOCAL.value, InstallMode.DEB_LOCAL.value):
+        return True
+    if app.local_path and _is_within_dir(Path(app.local_path), base_home / ".local/opt"):
+        return True
+    return False
+
+
+def can_uninstall_app(app: InstalledApp) -> bool:
+    """Returns True if Fedora App Finder supports uninstalling this tracked application."""
+    return app.kind not in (
+        ArtifactKind.SHELL_INSTALLER.value,
+        ArtifactKind.WEB_PAGE.value,
+        ArtifactKind.AUR_PACKAGE.value,
+    )
+
+
+def describe_uninstall_action(app: InstalledApp, home_dir: Optional[Path] = None) -> str:
+    """Returns a clear, human-readable summary of how `app` will be uninstalled."""
+    home = home_dir or Path.home()
+    if not can_uninstall_app(app):
+        return "Shell script installations cannot be uninstalled automatically. You can still remove it from the list or remove its menu entry."
+
+    if app.kind == ArtifactKind.SNAP.value:
+        pkg = app.package_id or app.slug
+        return f"Uninstall Ubuntu Snap package '{pkg}' via `snap remove` (requires administrator password)."
+
+    if app.kind in (ArtifactKind.FLATPAK.value, ArtifactKind.FLATPAKREF.value):
+        fp_id = app.package_id or app.slug
+        if app.install_mode == InstallMode.FLATPAK_SYSTEM.value:
+            return f"Uninstall system-wide Flatpak '{fp_id}' via `flatpak uninstall --system` (requires administrator password)."
+        return f"Uninstall user Flatpak '{fp_id}' via `flatpak uninstall --user`."
+
+    if app.kind == ArtifactKind.COPR_REPO.value:
+        pkg = app.package_id or app.slug
+        if "/" in pkg:
+            return f"Remove Fedora COPR repository '{pkg}' via `dnf copr remove` (requires administrator password)."
+        return f"Uninstall Fedora RPM package '{pkg}' via `dnf remove` (requires administrator password)."
+
+    if app.kind == ArtifactKind.APPIMAGE.value:
+        target = app.local_path or str(home / ".local/share/AppImages" / f"{app.slug}.AppImage")
+        return f"Delete local AppImage ({target}), its CLI symlink in ~/.local/bin, icon, and menu entry."
+
+    if app.kind in (ArtifactKind.ARCHIVE.value, ArtifactKind.DEB.value, ArtifactKind.UBUNTU_PACKAGE.value):
+        if _is_local_opt_install(app, home):
+            target = app.local_path or str(home / ".local/opt" / app.slug)
+            return f"Delete local installation directory ({target}), CLI symlinks in ~/.local/bin, icons, and menu entry."
+        pkg = app.package_id or app.slug
+        return f"Uninstall Fedora RPM package '{pkg}' via `dnf remove` (requires administrator password)."
+
+    if app.kind in (ArtifactKind.DNF_PACKAGE.value, ArtifactKind.RPM.value):
+        pkg = app.package_id or app.slug
+        return f"Uninstall Fedora RPM package '{pkg}' via `dnf remove` (requires administrator password)."
+
+    return f"Uninstall '{app.name}' and remove its Fedora menu entry."
+
+
+def _resolve_installed_rpm_name(app: InstalledApp) -> tuple[str, Optional[bool]]:
+    """Returns `(rpm_name, is_installed)` checking RPM DB when `rpm` is available."""
+    candidates: list[str] = []
+    for cand in (app.package_id, app.slug):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    if not candidates:
+        return "", None
+
+    if shutil.which("rpm"):
+        queried = False
+        for cand in candidates:
+            try:
+                proc = subprocess.run(["rpm", "-q", cand], capture_output=True, text=True, timeout=10)
+                queried = True
+                if proc.returncode == 0:
+                    return cand, True
+            except Exception:
+                continue
+        if queried:
+            return candidates[0], False
+
+    return candidates[0], None
+
+
+def _cleanup_user_icons(slug: str, icons_root: Path, on_log: LogCallback) -> None:
+    if not slug or not icons_root.is_dir():
+        return
+    hicolor = icons_root / "hicolor"
+    if not hicolor.is_dir():
+        return
+    for size_dir in hicolor.iterdir():
+        apps_icons = size_dir / "apps"
+        if not apps_icons.is_dir():
+            continue
+        for ext in (".png", ".svg", ".xpm", ".ico"):
+            icon_file = apps_icons / f"{slug}{ext}"
+            if icon_file.is_file() or icon_file.is_symlink():
+                try:
+                    icon_file.unlink()
+                    on_log(f"Removed icon: {icon_file}")
+                except OSError:
+                    pass
+
+
+def _cleanup_local_bin_links(bin_dir: Path, slug: str, target_root: Path, on_log: LogCallback) -> None:
+    if not bin_dir.is_dir():
+        return
+    try:
+        resolved_root = target_root.resolve()
+    except OSError:
+        resolved_root = target_root
+    raw_root_str = str(target_root)
+    resolved_root_str = str(resolved_root)
+
+    for entry in list(bin_dir.iterdir()):
+        if not entry.is_symlink():
+            continue
+        should_remove = False
+        try:
+            resolved_target = entry.resolve()
+            if resolved_target == resolved_root or resolved_root in resolved_target.parents:
+                should_remove = True
+        except OSError:
+            pass
+        if not should_remove:
+            try:
+                raw_target = str(entry.readlink())
+                if (
+                    raw_target == raw_root_str
+                    or raw_target.startswith(raw_root_str + "/")
+                    or raw_target == resolved_root_str
+                    or raw_target.startswith(resolved_root_str + "/")
+                ):
+                    should_remove = True
+            except OSError:
+                pass
+        if should_remove:
+            try:
+                entry.unlink()
+                on_log(f"Removed CLI symlink: {entry}")
+            except OSError:
+                pass
+
+
+def _cleanup_user_desktop_entries(
+    app: InstalledApp,
+    user_apps_dir: Path,
+    on_log: LogCallback,
+    extra_names: Optional[list[str]] = None,
+) -> bool:
+    removed_any = False
+    if not user_apps_dir.is_dir():
+        return False
+
+    candidates: list[Path] = []
+    if app.desktop_entry_path:
+        candidates.append(Path(app.desktop_entry_path))
+    if app.slug:
+        candidates.append(user_apps_dir / f"{app.slug}.desktop")
+        candidates.append(user_apps_dir / f"faf-{app.slug}.desktop")
+    if app.kind == ArtifactKind.SNAP.value and app.package_id:
+        candidates.append(user_apps_dir / f"{app.package_id}_{app.package_id}.desktop")
+        candidates.append(user_apps_dir / f"{app.package_id}.desktop")
+    for name in extra_names or []:
+        if name:
+            candidates.append(user_apps_dir / Path(name).name)
+
+    seen: set[Path] = set()
+    for path in candidates:
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        if remove_menu_entry(path, on_log=on_log, user_apps_dir=user_apps_dir, refresh_cache=False):
+            removed_any = True
+    return removed_any
+
+
+def _uninstall_local_appimage(app: InstalledApp, home: Path, on_log: LogCallback) -> None:
+    appimage_dir = home / ".local/share/AppImages"
+    bin_dir = home / ".local/bin"
+    icons_root = home / ".local/share/icons"
+
+    target: Optional[Path] = None
+    if app.local_path and _is_within_dir(Path(app.local_path), appimage_dir):
+        target = Path(app.local_path)
+    elif app.slug:
+        target = appimage_dir / f"{app.slug}.AppImage"
+
+    if target is not None:
+        _cleanup_local_bin_links(bin_dir, app.slug, target, on_log)
+        if (target.is_file() or target.is_symlink()) and _is_within_dir(target, appimage_dir):
+            target.unlink()
+            on_log(f"Removed AppImage: {target}")
+        else:
+            on_log(f"AppImage file already absent ({target}); cleaning up remaining entries...")
+
+    _cleanup_user_icons(app.slug, icons_root, on_log)
+
+
+def _uninstall_local_opt(app: InstalledApp, home: Path, on_log: LogCallback) -> list[str]:
+    local_opt = home / ".local/opt"
+    bin_dir = home / ".local/bin"
+    icons_root = home / ".local/share/icons"
+    extra_desktop_names: list[str] = []
+
+    target_dir: Optional[Path] = None
+    if app.local_path and _is_within_dir(Path(app.local_path), local_opt):
+        target_dir = Path(app.local_path)
+    elif app.slug:
+        target_dir = local_opt / app.slug
+
+    if target_dir is not None:
+        if target_dir.is_dir():
+            # Record any .desktop files installed from a local .deb extraction before removing target_dir
+            deb_apps = target_dir / "usr/share/applications"
+            if deb_apps.is_dir():
+                extra_desktop_names = [df.name for df in deb_apps.glob("*.desktop")]
+
+            # Remove user icons copied from a local .deb extraction without touching shared icon dirs
+            deb_icons = target_dir / "usr/share/icons"
+            if deb_icons.is_dir() and icons_root.is_dir():
+                for src_icon in deb_icons.rglob("*"):
+                    if src_icon.is_file():
+                        rel = src_icon.relative_to(deb_icons)
+                        user_icon = icons_root / rel
+                        if user_icon.is_file() and _is_within_dir(user_icon, icons_root):
+                            try:
+                                user_icon.unlink()
+                                on_log(f"Removed icon: {user_icon}")
+                            except OSError:
+                                pass
+
+        _cleanup_local_bin_links(bin_dir, app.slug, target_dir, on_log)
+
+        if target_dir.is_dir() and _is_within_dir(target_dir, local_opt):
+            shutil.rmtree(target_dir)
+            on_log(f"Removed local installation directory: {target_dir}")
+        else:
+            on_log(f"Local directory already absent ({target_dir}); cleaning up remaining entries...")
+
+    _cleanup_user_icons(app.slug, icons_root, on_log)
+    return extra_desktop_names
+
+
+def _uninstall_rpm_package(app: InstalledApp, on_log: LogCallback) -> None:
+    pkg, is_installed = _resolve_installed_rpm_name(app)
+    if not pkg:
+        raise InstallError(f"Cannot determine Fedora RPM package name for '{app.name}'.")
+    if is_installed is False:
+        on_log(f"RPM package '{pkg}' is not currently installed; cleaning up remaining entries...")
+        return
+    on_log(f"Uninstalling Fedora RPM package '{pkg}' via DNF...")
+    _run_streamed(["pkexec", "dnf", "remove", "-y", pkg], on_log)
+
+
+def _uninstall_snap_app(app: InstalledApp, on_log: LogCallback) -> None:
+    pkg = app.package_id or app.slug
+    if not pkg:
+        raise InstallError(f"Cannot determine Snap package name for '{app.name}'.")
+    if shutil.which("snap"):
+        try:
+            proc = subprocess.run(["snap", "list", pkg], capture_output=True, text=True, timeout=10)
+            combined = (proc.stdout + "\n" + proc.stderr).lower()
+            if proc.returncode != 0 and "no matching snaps installed" in combined:
+                on_log(f"Snap package '{pkg}' is not currently installed; cleaning up remaining entries...")
+                return
+        except Exception:
+            pass
+    on_log(f"Uninstalling Snap package '{pkg}'...")
+    _run_streamed(["pkexec", "snap", "remove", pkg], on_log)
+
+
+def _uninstall_flatpak_app(app: InstalledApp, on_log: LogCallback) -> None:
+    app_id = app.package_id
+    if not app_id and app.local_path and app.local_path.lower().endswith(".flatpakref"):
+        ref_path = Path(app.local_path)
+        if ref_path.is_file():
+            app_id = _parse_flatpakref_app_id(ref_path)
+    app_id = app_id or app.slug
+    if not app_id:
+        raise InstallError(f"Cannot determine Flatpak application ID for '{app.name}'.")
+
+    user_scope = app.install_mode != InstallMode.FLATPAK_SYSTEM.value
+    if shutil.which("flatpak"):
+        scopes = ("--user", "--system") if user_scope else ("--system", "--user")
+        found_scope: Optional[str] = None
+        not_installed_count = 0
+        for sc in scopes:
+            try:
+                proc = subprocess.run(["flatpak", "info", sc, app_id], capture_output=True, text=True, timeout=10)
+                if proc.returncode == 0:
+                    found_scope = sc
+                    break
+                if "not installed" in (proc.stdout + proc.stderr).lower():
+                    not_installed_count += 1
+            except Exception:
+                continue
+        if found_scope is not None:
+            user_scope = found_scope == "--user"
+        elif not_installed_count == len(scopes):
+            on_log(f"Flatpak '{app_id}' is not currently installed; cleaning up remaining entries...")
+            return
+
+    scope_flag = "--user" if user_scope else "--system"
+    cmd = ["flatpak", "uninstall", "-y", scope_flag, app_id]
+    if not user_scope:
+        cmd = ["pkexec"] + cmd
+    on_log(f"Uninstalling Flatpak '{app_id}' ({scope_flag})...")
+    _run_streamed(cmd, on_log)
+
+
+def _uninstall_copr(app: InstalledApp, on_log: LogCallback) -> None:
+    pkg = app.package_id or app.slug
+    if not pkg:
+        raise InstallError(f"Cannot determine COPR repository or package name for '{app.name}'.")
+    if "/" in pkg:
+        on_log(f"Removing Fedora COPR repository '{pkg}'...")
+        _run_streamed(["pkexec", "dnf", "copr", "remove", "-y", pkg], on_log)
+    else:
+        _uninstall_rpm_package(app, on_log)
+
+
+def uninstall_installed_app(
+    app: InstalledApp,
+    on_log: LogCallback,
+    home_dir: Optional[Path] = None,
+    refresh_caches: bool = True,
+) -> None:
+    """Uninstalls a previously installed application and cleans up its user Fedora menu entry."""
+    if not can_uninstall_app(app):
+        raise InstallError(
+            f"'{app.name}' was installed via an unsupported or custom script method ({app.kind}) and cannot be uninstalled automatically."
+        )
+
+    home = home_dir or Path.home()
+    user_apps_dir = home / ".local/share/applications"
+    extra_desktop_names: list[str] = []
+
+    on_log(f"Uninstalling {app.name} ({app.kind})...")
+
+    if app.kind == ArtifactKind.SNAP.value:
+        _uninstall_snap_app(app, on_log)
+    elif app.kind in (ArtifactKind.FLATPAK.value, ArtifactKind.FLATPAKREF.value):
+        _uninstall_flatpak_app(app, on_log)
+    elif app.kind in (ArtifactKind.DNF_PACKAGE.value, ArtifactKind.RPM.value):
+        _uninstall_rpm_package(app, on_log)
+    elif app.kind == ArtifactKind.COPR_REPO.value:
+        _uninstall_copr(app, on_log)
+    elif app.kind == ArtifactKind.APPIMAGE.value:
+        _uninstall_local_appimage(app, home, on_log)
+    elif app.kind in (ArtifactKind.ARCHIVE.value, ArtifactKind.DEB.value, ArtifactKind.UBUNTU_PACKAGE.value):
+        if _is_local_opt_install(app, home):
+            extra_desktop_names = _uninstall_local_opt(app, home, on_log)
+        else:
+            _uninstall_rpm_package(app, on_log)
+    else:
+        raise InstallError(f"Unsupported artifact kind for uninstall: {app.kind}")
+
+    _cleanup_user_desktop_entries(app, user_apps_dir, on_log, extra_names=extra_desktop_names)
+    if refresh_caches:
+        refresh_fedora_menu_caches(on_log)
+    on_log(f"Uninstalled '{app.name}' successfully.")

@@ -20,7 +20,7 @@ from .archive_inspector import (
 )
 from .deb_converter import inspect_deb
 from .menu_manager import find_existing_desktop_file, is_in_fedora_menu, parse_desktop_file
-from .models import ArtifactKind, InstallMode, InstalledApp, SourceType
+from .models import ArtifactKind, InstallMode, InstalledApp, SearchResult, SourceType
 from .searchers import (
     HTTP_TIMEOUT,
     USER_AGENT,
@@ -155,6 +155,34 @@ class InstalledAppsRegistry:
         if app_id in self._apps:
             del self._apps[app_id]
             self.save()
+
+    def find_matching_app(self, result: SearchResult) -> Optional[InstalledApp]:
+        """Finds a tracked InstalledApp corresponding to a SearchResult, if already installed."""
+        candidate_slug = slugify(result.package_id or result.name)
+        exact_id = f"{result.kind.value}:{result.package_id or candidate_slug}"
+        if exact_id in self._apps:
+            return self._apps[exact_id]
+
+        compatible_groups = (
+            {ArtifactKind.DNF_PACKAGE.value, ArtifactKind.RPM.value, ArtifactKind.COPR_REPO.value},
+            {ArtifactKind.FLATPAK.value, ArtifactKind.FLATPAKREF.value},
+            {ArtifactKind.DEB.value, ArtifactKind.UBUNTU_PACKAGE.value},
+            {ArtifactKind.SNAP.value},
+            {ArtifactKind.APPIMAGE.value},
+            {ArtifactKind.ARCHIVE.value},
+        )
+        compat_kinds = next((g for g in compatible_groups if result.kind.value in g), {result.kind.value})
+
+        for app in self._apps.values():
+            if result.local_path and app.local_path and app.local_path == str(result.local_path):
+                return app
+            if app.kind not in compat_kinds:
+                continue
+            if result.package_id and app.package_id and app.package_id.lower() == result.package_id.lower():
+                return app
+            if result.package_id and app.slug and app.slug == slugify(result.package_id):
+                return app
+        return None
 
     def refresh_menu_statuses(self) -> None:
         """Re-checks actual Fedora menu visibility for every tracked app."""

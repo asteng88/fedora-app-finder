@@ -6,6 +6,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock, patch
 
 from fedora_app_finder.archive_inspector import (
@@ -14,14 +15,21 @@ from fedora_app_finder.archive_inspector import (
     parse_github_repo_from_url,
 )
 from fedora_app_finder.deb_converter import SYSTEM_OWNED_DIRS, build_rpm_from_deb, inspect_deb
-from fedora_app_finder.installers import build_rpm_from_archive, update_installed_app
+from fedora_app_finder.installers import (
+    InstallError,
+    build_rpm_from_archive,
+    can_uninstall_app,
+    describe_uninstall_action,
+    uninstall_installed_app,
+    update_installed_app,
+)
 from fedora_app_finder.menu_manager import (
     ensure_menu_entry,
     infer_menu_category,
     normalize_categories_line,
     parse_desktop_file,
 )
-from fedora_app_finder.models import ArtifactKind, InstallMode, InstalledApp, SourceType
+from fedora_app_finder.models import ArtifactKind, InstallMode, InstalledApp, SearchResult, SourceType
 from fedora_app_finder.registry import (
     InstalledAppsRegistry,
     check_app_update,
@@ -560,11 +568,246 @@ path: Antigravity-2.37.0.AppImage
             self.assertEqual(first_inst.text(4), "Not in Menu")
             self.assertIn("Build RPM", win.update_one_btn.text())
             self.assertTrue(win.set_source_btn.isEnabled())
+            self.assertTrue(win.uninstall_app_btn.isEnabled())
+
+            # Search & Install tab shows Uninstall button when a search result matches an installed app
+            self.assertTrue(win.search_uninstall_btn.isHidden())
+            deb_installed = InstalledApp(
+                app_id="deb:upnote-demo",
+                name="upnote-demo",
+                slug="upnote-demo",
+                source=SourceType.DOWNLOADS.value,
+                kind=ArtifactKind.DEB.value,
+                version="9.8.1",
+                local_path=str(deb_path),
+            )
+            win.registry.upsert(deb_installed)
+            win.refresh_installed_apps_view()
+            self.assertFalse(win.search_uninstall_btn.isHidden())
+            self.assertTrue(win.search_uninstall_btn.isEnabled())
+
+            # Completing uninstall removes the app from registry & hides search Uninstall button
+            with mock.patch("fedora_app_finder.ui.QMessageBox.information"):
+                win._on_uninstall_success("Uninstalled upnote-demo successfully!", deb_installed)
+            self.assertIsNone(win.registry.get("deb:upnote-demo"))
+            self.assertTrue(win.search_uninstall_btn.isHidden())
 
             # In-app toast banner works
             win.show_in_app_toast("1 update available", show_updates_btn=True)
             self.assertFalse(win.toast_banner.isHidden())
             win.close()
+
+    def test_uninstall_local_appimage_and_opt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # 1. Local AppImage setup
+            ai_dir = home / ".local/share/AppImages"
+            bin_dir = home / ".local/bin"
+            apps_dir = home / ".local/share/applications"
+            icons_dir = home / ".local/share/icons/hicolor/256x256/apps"
+            for d in (ai_dir, bin_dir, apps_dir, icons_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            ai_file = ai_dir / "demo-notes.AppImage"
+            ai_file.write_bytes(b"fake-appimage")
+            keep_ai = ai_dir / "other.AppImage"
+            keep_ai.write_bytes(b"keep-me")
+            bin_link = bin_dir / "demo-notes"
+            bin_link.symlink_to(ai_file)
+            icon_file = icons_dir / "demo-notes.png"
+            icon_file.write_bytes(b"png")
+            desktop_file = apps_dir / "demo-notes.desktop"
+            desktop_file.write_text("[Desktop Entry]\nName=Demo Notes\n", encoding="utf-8")
+
+            app = InstalledApp(
+                app_id="appimage:demo-notes",
+                name="Demo Notes",
+                slug="demo-notes",
+                source=SourceType.DOWNLOADS.value,
+                kind=ArtifactKind.APPIMAGE.value,
+                local_path=str(ai_file),
+                in_menu=True,
+                desktop_entry_path=str(desktop_file),
+            )
+            logs: list[str] = []
+            uninstall_installed_app(app, on_log=logs.append, home_dir=home, refresh_caches=False)
+
+            self.assertFalse(ai_file.exists())
+            self.assertTrue(keep_ai.exists())
+            self.assertFalse(bin_link.exists() or bin_link.is_symlink())
+            self.assertFalse(icon_file.exists())
+            self.assertFalse(desktop_file.exists())
+
+            # 2. Local ~/.local/opt (.deb local) setup
+            opt_dir = home / ".local/opt/mytool"
+            (opt_dir / "usr/bin").mkdir(parents=True)
+            (opt_dir / "usr/share/applications").mkdir(parents=True)
+            (opt_dir / "usr/share/icons/hicolor/128x128/apps").mkdir(parents=True)
+            exe = opt_dir / "usr/bin/mytool-cli"
+            exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            (opt_dir / "usr/share/applications/mytool-extra.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+            (opt_dir / "usr/share/icons/hicolor/128x128/apps/mytool-extra.png").write_bytes(b"png")
+
+            cli_link = bin_dir / "mytool-cli"
+            cli_link.symlink_to(exe)
+            extra_df = apps_dir / "mytool-extra.desktop"
+            extra_df.write_text("[Desktop Entry]\nName=MyTool\n", encoding="utf-8")
+            copied_icon = home / ".local/share/icons/hicolor/128x128/apps/mytool-extra.png"
+            copied_icon.parent.mkdir(parents=True, exist_ok=True)
+            copied_icon.write_bytes(b"png")
+            other_icon = home / ".local/share/icons/hicolor/128x128/apps/unrelated.png"
+            other_icon.write_bytes(b"keep")
+
+            deb_local_app = InstalledApp(
+                app_id="deb:mytool",
+                name="MyTool",
+                slug="mytool",
+                source=SourceType.DOWNLOADS.value,
+                kind=ArtifactKind.DEB.value,
+                install_mode=InstallMode.DEB_LOCAL.value,
+                local_path=str(opt_dir),
+                in_menu=True,
+                desktop_entry_path=str(extra_df),
+            )
+            uninstall_installed_app(deb_local_app, on_log=logs.append, home_dir=home, refresh_caches=False)
+
+            self.assertFalse(opt_dir.exists())
+            self.assertFalse(cli_link.exists() or cli_link.is_symlink())
+            self.assertFalse(extra_df.exists())
+            self.assertFalse(copied_icon.exists())
+            self.assertTrue(other_icon.exists())
+
+    def test_uninstall_package_managers_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            apps_dir = home / ".local/share/applications"
+            apps_dir.mkdir(parents=True)
+
+            # Snap uninstall + user desktop cleanup
+            snap_df = apps_dir / "upnote_upnote.desktop"
+            snap_df.write_text("[Desktop Entry]\nName=UpNote\n", encoding="utf-8")
+            snap_app = InstalledApp(
+                app_id="snap:upnote",
+                name="UpNote",
+                slug="upnote",
+                source=SourceType.SNAP.value,
+                kind=ArtifactKind.SNAP.value,
+                package_id="upnote",
+                desktop_entry_path=str(snap_df),
+            )
+            with mock.patch("fedora_app_finder.installers._run_streamed") as run_mock, mock.patch(
+                "fedora_app_finder.installers.shutil.which", return_value=None
+            ):
+                uninstall_installed_app(snap_app, on_log=lambda _: None, home_dir=home, refresh_caches=False)
+                run_mock.assert_called_once_with(["pkexec", "snap", "remove", "upnote"], mock.ANY)
+            self.assertFalse(snap_df.exists())
+
+            # Flatpak user vs system
+            fp_user = InstalledApp(
+                app_id="flatpak:org.demo.App",
+                name="Demo Flatpak",
+                slug="org-demo-app",
+                source=SourceType.FLATHUB.value,
+                kind=ArtifactKind.FLATPAK.value,
+                install_mode=InstallMode.FLATPAK_USER.value,
+                package_id="org.demo.App",
+            )
+            with mock.patch("fedora_app_finder.installers._run_streamed") as run_mock, mock.patch(
+                "fedora_app_finder.installers.shutil.which", return_value=None
+            ):
+                uninstall_installed_app(fp_user, on_log=lambda _: None, home_dir=home, refresh_caches=False)
+                run_mock.assert_called_once_with(["flatpak", "uninstall", "-y", "--user", "org.demo.App"], mock.ANY)
+
+            fp_sys = InstalledApp(
+                app_id="flatpak:org.demo.SysApp",
+                name="Sys Flatpak",
+                slug="org-demo-sysapp",
+                source=SourceType.FLATHUB.value,
+                kind=ArtifactKind.FLATPAK.value,
+                install_mode=InstallMode.FLATPAK_SYSTEM.value,
+                package_id="org.demo.SysApp",
+            )
+            with mock.patch("fedora_app_finder.installers._run_streamed") as run_mock, mock.patch(
+                "fedora_app_finder.installers.shutil.which", return_value=None
+            ):
+                uninstall_installed_app(fp_sys, on_log=lambda _: None, home_dir=home, refresh_caches=False)
+                run_mock.assert_called_once_with(
+                    ["pkexec", "flatpak", "uninstall", "-y", "--system", "org.demo.SysApp"], mock.ANY
+                )
+
+            # Converted .deb RPM uninstall via DNF (must not touch downloaded .deb in ~/Downloads)
+            dl_deb = home / "Downloads/upnote.deb"
+            dl_deb.parent.mkdir(parents=True)
+            dl_deb.write_bytes(b"deb")
+            deb_rpm_app = InstalledApp(
+                app_id="deb:upnote",
+                name="UpNote",
+                slug="upnote",
+                source=SourceType.DOWNLOADS.value,
+                kind=ArtifactKind.DEB.value,
+                install_mode=InstallMode.DEB_RPM.value,
+                local_path=str(dl_deb),
+            )
+            with mock.patch("fedora_app_finder.installers._run_streamed") as run_mock, mock.patch(
+                "fedora_app_finder.installers.shutil.which", return_value=None
+            ):
+                uninstall_installed_app(deb_rpm_app, on_log=lambda _: None, home_dir=home, refresh_caches=False)
+                run_mock.assert_called_once_with(["pkexec", "dnf", "remove", "-y", "upnote"], mock.ANY)
+            self.assertTrue(dl_deb.exists())
+
+            # COPR repo-only removal
+            copr_app = InstalledApp(
+                app_id="copr:owner/proj",
+                name="owner/proj",
+                slug="owner-proj",
+                source=SourceType.COPR.value,
+                kind=ArtifactKind.COPR_REPO.value,
+                package_id="owner/proj",
+            )
+            with mock.patch("fedora_app_finder.installers._run_streamed") as run_mock:
+                uninstall_installed_app(copr_app, on_log=lambda _: None, home_dir=home, refresh_caches=False)
+                run_mock.assert_called_once_with(["pkexec", "dnf", "copr", "remove", "-y", "owner/proj"], mock.ANY)
+
+            # Shell script installer cannot be auto-uninstalled
+            script_app = InstalledApp(
+                app_id="script:custom",
+                name="Custom Script",
+                slug="custom",
+                source=SourceType.DOWNLOADS.value,
+                kind=ArtifactKind.SHELL_INSTALLER.value,
+            )
+            self.assertFalse(can_uninstall_app(script_app))
+            self.assertIn("cannot be uninstalled automatically", describe_uninstall_action(script_app))
+            with self.assertRaises(InstallError):
+                uninstall_installed_app(script_app, on_log=lambda _: None, home_dir=home, refresh_caches=False)
+
+    def test_registry_find_matching_app(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = InstalledAppsRegistry(Path(td) / "installed.json")
+            reg.upsert(
+                InstalledApp(
+                    app_id="snap:upnote",
+                    name="UpNote",
+                    slug="upnote",
+                    source=SourceType.SNAP.value,
+                    kind=ArtifactKind.SNAP.value,
+                    package_id="upnote",
+                )
+            )
+            snap_res = SearchResult(
+                name="UpNote",
+                source=SourceType.SNAP,
+                kind=ArtifactKind.SNAP,
+                package_id="upnote",
+            )
+            dnf_res = SearchResult(
+                name="UpNote",
+                source=SourceType.DNF,
+                kind=ArtifactKind.DNF_PACKAGE,
+                package_id="upnote",
+            )
+            self.assertIsNotNone(reg.find_matching_app(snap_res))
+            self.assertIsNone(reg.find_matching_app(dnf_res))
 
 
 if __name__ == "__main__":
