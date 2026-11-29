@@ -111,6 +111,9 @@ class ArchiveMetadata:
     url_scheme: Optional[str]
     desktop_name: Optional[str]
     all_executables: list[str] = field(default_factory=list)
+    homepage_url: str = ""
+    github_repo: str = ""
+    update_feed_url: str = ""
 
 
 @dataclass
@@ -146,6 +149,8 @@ class InstalledApp:
     homepage_url: str = ""
     github_repo: str = ""
     aur_pkgbase: str = ""
+    update_feed_url: str = ""
+    update_source_label: str = ""
     confinement: str = ""
     local_path: str = ""
     in_menu: bool = False

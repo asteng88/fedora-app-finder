@@ -122,7 +122,12 @@ def _is_linux_asset_name(name: str, arch: str) -> bool:
     return any(tok in lower for tok in linux_hints)
 
 
-def _asset_rank(kind: ArtifactKind, filename: str, arch: str) -> int:
+def _asset_rank(
+    kind: ArtifactKind,
+    filename: str,
+    arch: str,
+    prefer_kind: Optional[ArtifactKind] = None,
+) -> int:
     lower = filename.lower()
     base = {
         ArtifactKind.RPM: 100,
@@ -132,6 +137,15 @@ def _asset_rank(kind: ArtifactKind, filename: str, arch: str) -> int:
         ArtifactKind.ARCHIVE: 60,
         ArtifactKind.SHELL_INSTALLER: 40,
     }.get(kind, 10)
+    if prefer_kind is not None:
+        if kind == prefer_kind:
+            base += 40
+        elif prefer_kind in (ArtifactKind.ARCHIVE, ArtifactKind.DEB, ArtifactKind.RPM) and kind in (
+            ArtifactKind.RPM,
+            ArtifactKind.ARCHIVE,
+            ArtifactKind.DEB,
+        ):
+            base += 20
     if any(tok in lower for tok in _arch_aliases(arch)):
         base += 15
     if "fedora" in lower:
@@ -143,6 +157,18 @@ def _asset_rank(kind: ArtifactKind, filename: str, arch: str) -> int:
     if "musl" in lower:
         base -= 5
     return base
+
+
+def extract_version_from_text(text: str) -> str:
+    """Extracts a dotted version string (e.g. '2.37.0') from a filename, URL, or header."""
+    if not text:
+        return ""
+    # Strip common arch tokens and Fedora/distro tags so digits inside them aren't confused for versions
+    cleaned = re.sub(r"(?:x86_64|amd64|arm64|aarch64|fc\d+|el\d+|win64|win32|64bit|32bit)", " ", text, flags=re.IGNORECASE)
+    m = re.search(r"(?:^|[^0-9A-Za-z])v?(\d+\.\d+(?:\.\d+){0,2})(?:$|[^0-9])", cleaned)
+    if m:
+        return m.group(1)
+    return ""
 
 
 def _matches_query(text: str, query: str) -> bool:
@@ -623,11 +649,12 @@ class AurSearcher:
         return results
 
 
-def parse_srcinfo_sources(srcinfo_text: str, arch: Optional[str] = None) -> list[str]:
-    """Extracts upstream HTTP/HTTPS Linux download URLs from an AUR .SRCINFO file."""
+def parse_srcinfo_sources_with_names(srcinfo_text: str, arch: Optional[str] = None) -> list[tuple[str, str]]:
+    """Extracts (filename, url) pairs for upstream HTTP/HTTPS Linux downloads from an AUR .SRCINFO file."""
     target_arch = arch or host_arch()
     other_arches = {"x86_64", "aarch64", "i686", "armv7h", "arm"} - {target_arch}
-    urls: list[str] = []
+    wrong_tokens = _wrong_arch_tokens(target_arch)
+    pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
 
     for raw_line in srcinfo_text.splitlines():
@@ -643,34 +670,60 @@ def parse_srcinfo_sources(srcinfo_text: str, arch: Optional[str] = None) -> list
             if src_arch in other_arches:
                 continue
         # Handle AUR rename syntax: "filename::https://..."
+        rename_name = ""
         if "::" in val:
-            _, val = val.split("::", 1)
+            rename_name, val = val.split("::", 1)
+            rename_name = rename_name.strip()
+            val = val.strip()
         if not val.startswith(("http://", "https://")):
             continue
         if val in seen:
             continue
-        filename = unquote(Path(urlparse(val).path).name)
-        if filename and classify_filename(filename) is not None:
-            seen.add(val)
-            urls.append(val)
-    return urls
+        url_filename = unquote(Path(urlparse(val).path).name)
+        chosen_name = ""
+        if url_filename and classify_filename(url_filename) is not None:
+            chosen_name = url_filename
+        elif rename_name and classify_filename(rename_name) is not None:
+            chosen_name = rename_name
+        if not chosen_name:
+            continue
+        low = chosen_name.lower()
+        if any(tok in low for tok in wrong_tokens):
+            continue
+        seen.add(val)
+        pairs.append((chosen_name, val))
+    return pairs
 
 
-def resolve_aur_upstream_downloads(pkgbase: str) -> list[SearchResult]:
+def parse_srcinfo_sources(srcinfo_text: str, arch: Optional[str] = None) -> list[str]:
+    """Extracts upstream HTTP/HTTPS Linux download URLs from an AUR .SRCINFO file."""
+    return [url for _, url in parse_srcinfo_sources_with_names(srcinfo_text, arch=arch)]
+
+
+def resolve_aur_upstream_downloads(
+    pkgbase: str,
+    prefer_kind: Optional[ArtifactKind] = None,
+) -> list[SearchResult]:
     """Fetches an AUR package's .SRCINFO and returns direct Linux upstream downloads (.AppImage/.deb/.rpm/.tar.gz)."""
     srcinfo_url = f"https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={quote(pkgbase)}"
     resp = requests.get(srcinfo_url, headers={"User-Agent": USER_AGENT}, timeout=HTTP_TIMEOUT)
     resp.raise_for_status()
 
+    pkgver = ""
+    for raw_line in resp.text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("pkgver") and "=" in line:
+            pkgver = line.split("=", 1)[1].strip()
+            break
+
     arch = host_arch()
-    urls = parse_srcinfo_sources(resp.text, arch=arch)
+    pairs = parse_srcinfo_sources_with_names(resp.text, arch=arch)
     found: list[tuple[int, SearchResult]] = []
-    for url in urls:
-        filename = unquote(Path(urlparse(url).path).name)
+    for filename, url in pairs:
         kind = classify_filename(filename)
         if kind is None:
             continue
-        rank = _asset_rank(kind, filename, arch)
+        rank = _asset_rank(kind, filename, arch, prefer_kind=prefer_kind)
         found.append(
             (
                 rank,
@@ -679,10 +732,11 @@ def resolve_aur_upstream_downloads(pkgbase: str) -> list[SearchResult]:
                     source=SourceType.AUR,
                     kind=kind,
                     summary=f"Upstream Linux package extracted from Arch AUR ({pkgbase})",
+                    version=pkgver,
                     arch=arch,
                     download_url=url,
                     homepage_url=f"https://aur.archlinux.org/packages/{pkgbase}",
-                    extra={"aur_pkgbase": pkgbase},
+                    extra={"aur_pkgbase": pkgbase, "asset_name": filename},
                 ),
             )
         )

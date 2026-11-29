@@ -6,22 +6,34 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-from fedora_app_finder.archive_inspector import inspect_archive
+from fedora_app_finder.archive_inspector import (
+    inspect_archive,
+    parse_app_update_yml,
+    parse_github_repo_from_url,
+)
 from fedora_app_finder.deb_converter import SYSTEM_OWNED_DIRS, build_rpm_from_deb, inspect_deb
-from fedora_app_finder.installers import build_rpm_from_archive
+from fedora_app_finder.installers import build_rpm_from_archive, update_installed_app
 from fedora_app_finder.menu_manager import (
     ensure_menu_entry,
     infer_menu_category,
     normalize_categories_line,
     parse_desktop_file,
 )
-from fedora_app_finder.models import ArtifactKind, InstalledApp, SourceType
-from fedora_app_finder.registry import InstalledAppsRegistry, is_newer_version
+from fedora_app_finder.models import ArtifactKind, InstallMode, InstalledApp, SourceType
+from fedora_app_finder.registry import (
+    InstalledAppsRegistry,
+    check_app_update,
+    is_newer_version,
+    parse_electron_update_manifest,
+    parse_manual_online_source,
+)
 from fedora_app_finder.searchers import (
     DnfSearcher,
     DownloadsSearcher,
     classify_filename,
+    extract_version_from_text,
     parse_srcinfo_sources,
 )
 
@@ -152,6 +164,8 @@ class TestFedoraAppFinder(unittest.TestCase):
             self.assertEqual(meta.main_executable, "antigravity")
             self.assertEqual(meta.asar_icon_entry, "icon.png")
             self.assertTrue(meta.has_chrome_sandbox)
+            self.assertIn("antigravity-hub-auto-updater", meta.update_feed_url)
+            self.assertEqual(meta.homepage_url, "https://antigravity.google")
 
         ide = sources / "antigravity-ide.tar.gz"
         if ide.is_file():
@@ -162,6 +176,8 @@ class TestFedoraAppFinder(unittest.TestCase):
             self.assertEqual(meta.cli_executable, "bin/antigravity-ide")
             self.assertTrue(meta.icon_relpath and meta.icon_relpath.endswith("code.png"))
             self.assertTrue(meta.has_chrome_sandbox)
+            self.assertEqual(meta.update_feed_url, "")
+            self.assertEqual(meta.homepage_url, "https://antigravity.google")
 
     def test_deb_zstd_to_fedora_rpm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -269,6 +285,10 @@ Categories=TextEditor;
         self.assertTrue(is_newer_version("1.9.0", "1.10.0"))
         self.assertFalse(is_newer_version("2.36.0", "2.36.0"))
         self.assertFalse(is_newer_version("2.36.0", "2.35.9"))
+        self.assertFalse(is_newer_version("2.9.0", "2.9.0-1"))
+        self.assertFalse(is_newer_version("2.9.0", "v2.9.0"))
+        self.assertTrue(is_newer_version("2.9.0", "2.10.0-1"))
+        self.assertEqual(extract_version_from_text("Antigravity-2.37.0-x86_64.tar.gz"), "2.37.0")
 
         with tempfile.TemporaryDirectory() as td:
             reg_path = Path(td) / "installed.json"
@@ -296,6 +316,188 @@ Categories=TextEditor;
             self.assertTrue(loaded.update_available)
             self.assertEqual(loaded.latest_version, "9.23.0")
 
+    def test_parse_update_yml_manifest_and_manual_source(self) -> None:
+        feed, gh = parse_app_update_yml(
+            "provider: generic\nurl: https://updates.example.org/manifest/\nupdaterCacheDirName: demo\n"
+        )
+        self.assertEqual(feed, "https://updates.example.org/manifest/")
+        self.assertEqual(gh, "")
+
+        feed2, gh2 = parse_app_update_yml("provider: github\nowner: acme\nrepo: cool-app\n")
+        self.assertEqual(feed2, "")
+        self.assertEqual(gh2, "acme/cool-app")
+        self.assertEqual(parse_github_repo_from_url("git+https://github.com/acme/cool-app.git"), "acme/cool-app")
+
+        manifest = """version: 2.37.0
+files:
+  - url: Antigravity-2.37.0.AppImage
+    sha512: abc
+  - url: Antigravity-2.37.0-x86_64.tar.gz
+    sha512: def
+path: Antigravity-2.37.0.AppImage
+"""
+        ver, dl_url = parse_electron_update_manifest(
+            manifest,
+            base_url="https://updates.example.org/manifest/latest-linux.yml",
+            arch="x86_64",
+            prefer_kind=ArtifactKind.ARCHIVE,
+        )
+        self.assertEqual(ver, "2.37.0")
+        self.assertEqual(dl_url, "https://updates.example.org/manifest/Antigravity-2.37.0-x86_64.tar.gz")
+
+        self.assertEqual(parse_manual_online_source("aur:antigravity-ide")["aur_pkgbase"], "antigravity-ide")
+        self.assertEqual(
+            parse_manual_online_source("https://aur.archlinux.org/packages/antigravity-ide")["aur_pkgbase"],
+            "antigravity-ide",
+        )
+        self.assertEqual(parse_manual_online_source("acme/tool")["github_repo"], "acme/tool")
+        self.assertEqual(
+            parse_manual_online_source("https://antigravity.google/download")["update_feed_url"],
+            "https://antigravity.google/download",
+        )
+        with self.assertRaises(ValueError):
+            parse_manual_online_source("not a valid source")
+
+    def test_downloaded_app_checks_online_feed_and_aur(self) -> None:
+        # 1. Downloaded app with embedded electron-updater feed checks online manifest
+        app_feed = InstalledApp(
+            app_id="archive:antigravity",
+            name="Antigravity",
+            slug="antigravity",
+            source=SourceType.DOWNLOADS.value,
+            kind=ArtifactKind.ARCHIVE.value,
+            version="2.36.0",
+            install_mode=InstallMode.ARCHIVE_RPM.value,
+            update_feed_url="https://updates.example.org/manifest/",
+        )
+        manifest_resp = MagicMock()
+        manifest_resp.status_code = 200
+        manifest_resp.url = "https://updates.example.org/manifest/latest-linux.yml"
+        manifest_resp.headers = {"content-type": "text/yaml"}
+        manifest_resp.text = "version: 2.37.0\nfiles:\n  - url: Antigravity-2.37.0.tar.gz\n"
+
+        with patch("fedora_app_finder.registry.enrich_local_app_metadata", return_value=False), patch(
+            "fedora_app_finder.registry.requests.get", return_value=manifest_resp
+        ):
+            checked = check_app_update(app_feed)
+        self.assertTrue(checked.update_available)
+        self.assertEqual(checked.latest_version, "2.37.0")
+        self.assertEqual(checked.update_url, "https://updates.example.org/manifest/Antigravity-2.37.0.tar.gz")
+        self.assertIn("Update available: 2.37.0", checked.update_note)
+
+        # 2. Downloaded app with no feed auto-discovers AUR match with direct tarball URL
+        app_aur = InstalledApp(
+            app_id="archive:antigravity-ide",
+            name="Antigravity IDE",
+            slug="antigravity-ide",
+            source=SourceType.DOWNLOADS.value,
+            kind=ArtifactKind.ARCHIVE.value,
+            version="2.9.0",
+            install_mode=InstallMode.ARCHIVE_RPM.value,
+        )
+        aur_info_resp = MagicMock()
+        aur_info_resp.status_code = 200
+        aur_info_resp.raise_for_status = MagicMock()
+        aur_info_resp.json.return_value = {
+            "results": [{"Name": "antigravity-ide", "PackageBase": "antigravity-ide", "Version": "2.10.0-1", "Popularity": 5.0}]
+        }
+        srcinfo_resp = MagicMock()
+        srcinfo_resp.status_code = 200
+        srcinfo_resp.raise_for_status = MagicMock()
+        srcinfo_resp.text = (
+            "pkgbase = antigravity-ide\n"
+            "\tpkgver = 2.10.0\n"
+            "\tsource_x86_64 = antigravity-ide-2.10.0.tar.gz::https://cdn.example.org/builds/latest?id=42\n"
+        )
+
+        def fake_get(url: str, *args, **kwargs):
+            if "aur.archlinux.org/rpc/v5/info" in url:
+                return aur_info_resp
+            if ".SRCINFO" in url:
+                return srcinfo_resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("fedora_app_finder.registry.enrich_local_app_metadata", return_value=False), patch(
+            "fedora_app_finder.registry.requests.get", side_effect=fake_get
+        ), patch("fedora_app_finder.searchers.requests.get", side_effect=fake_get):
+            checked2 = check_app_update(app_aur)
+
+        self.assertTrue(checked2.update_available)
+        self.assertEqual(checked2.aur_pkgbase, "antigravity-ide")
+        self.assertEqual(checked2.latest_version, "2.10.0")
+        self.assertEqual(checked2.update_url, "https://cdn.example.org/builds/latest?id=42")
+        self.assertIn("AUR (antigravity-ide)", checked2.update_note)
+
+    def test_update_downloaded_app_downloads_builds_rpm_and_installs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            downloads_dir = root / "Downloads"
+            downloads_dir.mkdir()
+
+            # Build a real synthetic v2.0.0 tarball to serve as the mocked online download
+            app_dir = root / "SampleUpdateApp-2.0.0"
+            app_dir.mkdir()
+            exe = app_dir / "sample-update-app"
+            exe.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+            exe.chmod(0o755)
+            src_tar = root / "sample-update-app-2.0.0.tar.gz"
+            with tarfile.open(src_tar, "w:gz") as tf:
+                tf.add(app_dir, arcname="SampleUpdateApp-2.0.0")
+            tar_bytes = src_tar.read_bytes()
+
+            app = InstalledApp(
+                app_id="archive:sample-update-app",
+                name="Sample Update App",
+                slug="sample-update-app",
+                source=SourceType.DOWNLOADS.value,
+                kind=ArtifactKind.ARCHIVE.value,
+                version="1.0.0",
+                install_mode=InstallMode.ARCHIVE_RPM.value,
+                update_feed_url="https://updates.example.org/manifest/",
+                update_source_label="Update feed (updates.example.org)",
+                latest_version="2.0.0",
+                update_available=True,
+                update_url="https://updates.example.org/manifest/sample-update-app-2.0.0.tar.gz",
+                in_menu=False,
+            )
+
+            mock_dl_resp = MagicMock()
+            mock_dl_resp.__enter__.return_value = mock_dl_resp
+            mock_dl_resp.__exit__.return_value = None
+            mock_dl_resp.raise_for_status = MagicMock()
+            mock_dl_resp.url = app.update_url
+            mock_dl_resp.headers = {"content-length": str(len(tar_bytes))}
+            mock_dl_resp.iter_content.return_value = [tar_bytes]
+
+            installed_rpms: list[Path] = []
+            logs: list[str] = []
+
+            def fake_install_rpm(rpm_path: Path, on_log) -> None:
+                installed_rpms.append(rpm_path)
+                on_log(f"Mock-installed {rpm_path}")
+
+            try:
+                with patch("fedora_app_finder.installers.requests.get", return_value=mock_dl_resp), patch(
+                    "fedora_app_finder.installers.install_rpm_file", side_effect=fake_install_rpm
+                ), patch("fedora_app_finder.installers.send_desktop_toast", return_value=True):
+                    refreshed = update_installed_app(app, downloads_dir=downloads_dir, on_log=logs.append)
+
+                expected_dl = downloads_dir / "sample-update-app-2.0.0.tar.gz"
+                self.assertTrue(expected_dl.is_file(), "Latest archive must be downloaded into Downloads")
+                self.assertEqual(len(installed_rpms), 1, "Newly built RPM must be installed")
+                self.assertTrue(installed_rpms[0].is_file())
+                chk = subprocess.run(["rpm", "-K", "--nosignature", str(installed_rpms[0])], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+                self.assertEqual(refreshed.version, "2.0.0")
+                self.assertFalse(refreshed.update_available)
+                self.assertEqual(refreshed.local_path, str(expected_dl))
+                self.assertEqual(refreshed.update_feed_url, "https://updates.example.org/manifest/")
+            finally:
+                for p in installed_rpms:
+                    p.unlink(missing_ok=True)
+                (Path.home() / "rpmbuild/SPECS/sample-update-app.spec").unlink(missing_ok=True)
+                (Path.home() / "rpmbuild/SOURCES/sample-update-app-2.0.0.tar.gz").unlink(missing_ok=True)
+
     def test_gui_smoke(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PySide6.QtWidgets import QApplication
@@ -311,15 +513,18 @@ Categories=TextEditor;
             reg = InstalledAppsRegistry(reg_path)
             reg.upsert(
                 InstalledApp(
-                    app_id="github:demo/app",
+                    app_id="archive:demo-notes",
                     name="Demo Notes",
                     slug="demo-notes",
-                    source=SourceType.GITHUB.value,
-                    kind=ArtifactKind.APPIMAGE.value,
+                    source=SourceType.DOWNLOADS.value,
+                    kind=ArtifactKind.ARCHIVE.value,
+                    install_mode=InstallMode.ARCHIVE_RPM.value,
                     version="1.0.0",
                     latest_version="1.1.0",
                     update_available=True,
-                    update_note="Update available: 1.1.0",
+                    update_url="https://example.org/demo-notes-1.1.0.tar.gz",
+                    update_source_label="Update feed (example.org)",
+                    update_note="Update available: 1.1.0 (Update feed)",
                     in_menu=False,
                 )
             )
@@ -346,13 +551,15 @@ Categories=TextEditor;
             self.assertIn(SourceType.UBUNTU, win.source_checks)
             self.assertIn(SourceType.AUR, win.source_checks)
 
-            # Installed Apps tab shows our tracked app & update status
+            # Installed Apps tab shows our tracked downloaded app & RPM update action
             self.assertGreaterEqual(win.installed_tree.topLevelItemCount(), 1)
             self.assertIn("update", win.tabs.tabText(1).lower())
             first_inst = win.installed_tree.topLevelItem(0)
             assert first_inst is not None
             self.assertIn("Update available", first_inst.text(3))
             self.assertEqual(first_inst.text(4), "Not in Menu")
+            self.assertIn("Build RPM", win.update_one_btn.text())
+            self.assertTrue(win.set_source_btn.isEnabled())
 
             # In-app toast banner works
             win.show_in_app_toast("1 update available", show_updates_btn=True)

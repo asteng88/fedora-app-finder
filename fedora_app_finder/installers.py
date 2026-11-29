@@ -15,11 +15,11 @@ from urllib.parse import unquote, urlparse
 
 import requests
 
-from .archive_inspector import extract_asar_entry, inspect_archive, slugify
+from .archive_inspector import extract_asar_entry, inspect_archive, parse_github_repo_from_url, slugify
 from .deb_converter import build_rpm_from_deb, inspect_deb, install_deb_local
 from .menu_manager import ensure_menu_entry, infer_menu_category, refresh_fedora_menu_caches
 from .models import ArchiveMetadata, ArtifactKind, InstallMode, InstalledApp, SearchResult, SourceType
-from .registry import check_app_update, now_iso, send_desktop_toast
+from .registry import _preferred_kind_for_app, check_app_update, now_iso, send_desktop_toast
 from .searchers import classify_filename, resolve_aur_upstream_downloads, resolve_ubuntu_deb_url
 
 LogCallback = Callable[[str], None]
@@ -617,10 +617,14 @@ def execute_install(
     version = result.version
     package_id = result.package_id or ""
     local_installed_path = ""
+    downloaded_file_path: Optional[Path] = result.local_path
     desktop_entry: Optional[Path] = None
     resolved_cat = ""
+    homepage_url = result.homepage_url or ""
     github_repo = str(result.extra.get("repo") or "")
     aur_pkgbase = str(result.extra.get("aur_pkgbase") or "")
+    update_feed_url = str(result.extra.get("update_feed_url") or "")
+    update_source_label = str(result.extra.get("update_source_label") or "")
     confinement = str(result.extra.get("confinement") or "")
 
     if result.kind == ArtifactKind.DNF_PACKAGE:
@@ -650,10 +654,15 @@ def execute_install(
         deb_url = resolve_ubuntu_deb_url(result.homepage_url)
         on_log(f"Found Ubuntu .deb URL: {deb_url}")
         local_deb = download_file(deb_url, downloads_dir, on_log, on_progress)
+        downloaded_file_path = local_deb
         deb_meta = inspect_deb(local_deb)
         slug = deb_meta.slug
         app_name = deb_meta.package_name
         version = deb_meta.version
+        if deb_meta.homepage and not homepage_url:
+            homepage_url = deb_meta.homepage
+        if deb_meta.homepage and not github_repo:
+            github_repo = parse_github_repo_from_url(deb_meta.homepage)
         if mode == InstallMode.DEB_LOCAL:
             local_installed_path = str(
                 install_deb_local(local_deb, on_log, meta=deb_meta, add_to_menu=add_to_menu, menu_category=menu_category)
@@ -675,22 +684,33 @@ def execute_install(
             if not result.download_url:
                 raise InstallError("No local file path or download URL available.")
             local_file = download_file(result.download_url, downloads_dir, on_log, on_progress)
+        downloaded_file_path = local_file
 
         if result.kind == ArtifactKind.RPM:
             install_rpm_file(local_file, on_log)
             # Extract rpm Name/Version if available
-            q = subprocess.run(["rpm", "-qp", "--qf", "%{NAME}|%{VERSION}", str(local_file)], capture_output=True, text=True)
+            q = subprocess.run(["rpm", "-qp", "--qf", "%{NAME}|%{VERSION}|%{URL}", str(local_file)], capture_output=True, text=True)
             if q.returncode == 0 and "|" in q.stdout:
-                rname, rver = q.stdout.strip().split("|", 1)
-                slug = slugify(rname)
-                package_id = rname
-                app_name = rname
-                version = rver
+                parts = q.stdout.strip().split("|")
+                if len(parts) >= 2:
+                    rname, rver = parts[0], parts[1]
+                    slug = slugify(rname)
+                    package_id = rname
+                    app_name = rname
+                    version = rver
+                if len(parts) >= 3 and parts[2] and parts[2] != "(none)" and not homepage_url:
+                    homepage_url = parts[2]
+                    if not github_repo:
+                        github_repo = parse_github_repo_from_url(homepage_url)
         elif result.kind == ArtifactKind.DEB:
             deb_meta = inspect_deb(local_file)
             slug = deb_meta.slug
             app_name = deb_meta.package_name
             version = deb_meta.version
+            if deb_meta.homepage and not homepage_url:
+                homepage_url = deb_meta.homepage
+            if deb_meta.homepage and not github_repo:
+                github_repo = parse_github_repo_from_url(deb_meta.homepage)
             if mode == InstallMode.DEB_LOCAL:
                 local_installed_path = str(
                     install_deb_local(local_file, on_log, meta=deb_meta, add_to_menu=add_to_menu, menu_category=menu_category)
@@ -714,6 +734,12 @@ def execute_install(
             slug = arc_meta.slug
             app_name = arc_meta.app_name
             version = arc_meta.version
+            if arc_meta.homepage_url and not homepage_url:
+                homepage_url = arc_meta.homepage_url
+            if arc_meta.github_repo and not github_repo:
+                github_repo = arc_meta.github_repo
+            if arc_meta.update_feed_url and not update_feed_url:
+                update_feed_url = arc_meta.update_feed_url
             if mode == InstallMode.ARCHIVE_LOCAL:
                 local_installed_path = str(
                     install_archive_local(local_file, on_log, meta=arc_meta, add_to_menu=add_to_menu, menu_category=menu_category)
@@ -758,11 +784,13 @@ def execute_install(
         install_mode=mode.value,
         package_id=package_id,
         download_url=result.download_url or "",
-        homepage_url=result.homepage_url or "",
+        homepage_url=homepage_url,
         github_repo=github_repo,
         aur_pkgbase=aur_pkgbase,
+        update_feed_url=update_feed_url,
+        update_source_label=update_source_label,
         confinement=confinement,
-        local_path=local_installed_path or (str(result.local_path) if result.local_path else ""),
+        local_path=local_installed_path or (str(downloaded_file_path) if downloaded_file_path else ""),
         in_menu=bool(add_to_menu and desktop_entry and desktop_entry.is_file()),
         menu_category=resolved_cat,
         desktop_entry_path=str(desktop_entry) if desktop_entry else "",
@@ -779,8 +807,13 @@ def update_installed_app(
     downloads_dir: Path,
     on_log: LogCallback,
     on_progress: Optional[ProgressCallback] = None,
+    build_rpm: Optional[bool] = None,
 ) -> InstalledApp:
-    """Updates an installed application to its latest release and preserves its Fedora menu entry."""
+    """
+    Updates an installed application to its latest release and preserves its Fedora menu entry.
+    For downloaded/file-based apps, downloads the latest package to `downloads_dir` (~/Downloads),
+    builds a native Fedora RPM (for archives and .deb packages), and installs it via DNF.
+    """
     on_log(f"Updating {app.name} ({app.kind})...")
 
     if app.kind == ArtifactKind.SNAP.value:
@@ -801,31 +834,65 @@ def update_installed_app(
         if app.latest_version:
             app.version = app.latest_version
     else:
-        # GitHub Releases / AUR / URL-based update: check latest URL, download & reinstall
+        # Online source update (Update Feed / GitHub Releases / AUR / Webpage / Ubuntu Packages):
+        # 1. Resolve latest download URL if not already populated
         if not app.update_url:
+            on_log(f"Checking online source for latest release of {app.name}...")
             check_app_update(app)
         url = app.update_url
         if not url and app.aur_pkgbase:
-            aur_links = resolve_aur_upstream_downloads(app.aur_pkgbase)
+            aur_links = resolve_aur_upstream_downloads(
+                app.aur_pkgbase,
+                prefer_kind=_preferred_kind_for_app(app),
+            )
             if aur_links and aur_links[0].download_url:
                 url = aur_links[0].download_url
         if not url:
-            raise InstallError(f"No automatic download URL available to update '{app.name}'.")
+            raise InstallError(
+                f"No automatic online download URL was found for '{app.name}'. "
+                "Click 'Set Online Source...' to link its download page, update feed, GitHub repo, or AUR package."
+            )
 
-        fname = Path(urlparse(url).path).name
-        kind = classify_filename(fname) or ArtifactKind(app.kind)
-        mode = InstallMode(app.install_mode) if app.install_mode in {m.value for m in InstallMode} else InstallMode.DEFAULT
-        src_enum = next((s for s in SourceType if s.value == app.source), SourceType.WEB)
+        # 2. Download the latest package directly into ~/Downloads (downloads_dir)
+        on_log(f"Downloading latest version of {app.name} to {downloads_dir} ...")
+        downloaded_file = download_file(url, downloads_dir, on_log, on_progress)
+
+        # 3. Classify the downloaded artifact and select RPM build & install mode
+        kind = classify_filename(downloaded_file.name) or ArtifactKind(app.kind)
+        if kind == ArtifactKind.ARCHIVE:
+            if app.install_mode == InstallMode.ARCHIVE_LOCAL.value and build_rpm is not True:
+                mode = InstallMode.ARCHIVE_LOCAL
+            else:
+                mode = InstallMode.ARCHIVE_RPM
+        elif kind == ArtifactKind.DEB:
+            if app.install_mode == InstallMode.DEB_LOCAL.value and build_rpm is not True:
+                mode = InstallMode.DEB_LOCAL
+            else:
+                mode = InstallMode.DEB_RPM
+        else:
+            mode = InstallMode(app.install_mode) if app.install_mode in {m.value for m in InstallMode} else InstallMode.DEFAULT
+
+        if mode in (InstallMode.ARCHIVE_RPM, InstallMode.DEB_RPM):
+            on_log(f"Building Fedora RPM from {downloaded_file.name} and installing...")
+
+        src_enum = next((s for s in SourceType if s.value == app.source), SourceType.DOWNLOADS)
         synth_res = SearchResult(
             name=app.name,
             source=src_enum,
             kind=kind,
             summary=app.summary,
             version=app.latest_version or app.version,
+            local_path=downloaded_file,
             download_url=url,
             homepage_url=app.homepage_url or None,
             package_id=app.package_id or None,
-            extra={"repo": app.github_repo, "aur_pkgbase": app.aur_pkgbase, "confinement": app.confinement},
+            extra={
+                "repo": app.github_repo,
+                "aur_pkgbase": app.aur_pkgbase,
+                "update_feed_url": app.update_feed_url,
+                "update_source_label": app.update_source_label,
+                "confinement": app.confinement,
+            },
         )
         refreshed = execute_install(
             result=synth_res,
@@ -838,8 +905,14 @@ def update_installed_app(
         )
         if refreshed:
             refreshed.app_id = app.app_id
+            refreshed.source = app.source
             refreshed.github_repo = app.github_repo or refreshed.github_repo
             refreshed.aur_pkgbase = app.aur_pkgbase or refreshed.aur_pkgbase
+            refreshed.update_feed_url = app.update_feed_url or refreshed.update_feed_url
+            refreshed.update_source_label = app.update_source_label or refreshed.update_source_label
+            refreshed.homepage_url = refreshed.homepage_url or app.homepage_url
+            if mode in (InstallMode.ARCHIVE_RPM, InstallMode.DEB_RPM) or kind == ArtifactKind.RPM:
+                refreshed.local_path = str(downloaded_file)
             app = refreshed
 
     # Re-ensure menu entry if the user wants it in the Fedora menu
@@ -859,7 +932,7 @@ def update_installed_app(
     app.update_available = False
     app.latest_version = app.version
     app.update_url = ""
-    app.update_note = "Up to date"
+    app.update_note = f"Up to date ({app.update_source_label})" if app.update_source_label else "Up to date"
     send_desktop_toast(
         title=f"Updated {app.name}",
         body=f"{app.name} is now up to date ({app.version or 'latest'}).",

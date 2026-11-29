@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -54,10 +55,14 @@ from .models import (
 from .registry import (
     InstalledAppsRegistry,
     check_all_updates,
+    check_app_update,
+    check_local_artifact_online_update,
+    parse_manual_online_source,
     send_desktop_toast,
 )
 from .searchers import (
     SearchCoordinator,
+    classify_filename,
     resolve_aur_upstream_downloads,
     scan_webpage_for_linux_downloads,
 )
@@ -221,6 +226,61 @@ class UpdateCheckWorker(QThread):
         self.finished_check.emit(updates)
 
 
+class SingleAppUpdateCheckWorker(QThread):
+    checked = Signal(object)  # InstalledApp
+
+    def __init__(self, registry: InstalledAppsRegistry, app: InstalledApp) -> None:
+        super().__init__()
+        self.registry = registry
+        self.app = app
+
+    def run(self) -> None:
+        updated = check_app_update(self.app)
+        self.registry.upsert(updated)
+        self.checked.emit(updated)
+
+
+class LocalOnlineCheckWorker(QThread):
+    checked = Signal(object, str)  # InstalledApp probe, local_path_str
+
+    def __init__(
+        self,
+        app_name: str,
+        slug: str,
+        version: str,
+        kind: ArtifactKind,
+        local_path: Path,
+        homepage_url: str = "",
+        github_repo: str = "",
+        update_feed_url: str = "",
+    ) -> None:
+        super().__init__()
+        self.app_name = app_name
+        self.slug = slug
+        self.version = version
+        self.kind = kind
+        self.local_path = local_path
+        self.homepage_url = homepage_url
+        self.github_repo = github_repo
+        self.update_feed_url = update_feed_url
+
+    def run(self) -> None:
+        try:
+            probe = check_local_artifact_online_update(
+                app_name=self.app_name,
+                slug=self.slug,
+                version=self.version,
+                kind=self.kind,
+                homepage_url=self.homepage_url,
+                github_repo=self.github_repo,
+                update_feed_url=self.update_feed_url,
+                local_path=self.local_path,
+            )
+            self.checked.emit(probe, str(self.local_path))
+        except Exception:
+            pass
+
+
 class UpdateAppWorker(QThread):
     log_line = Signal(str)
     progress = Signal(int)
@@ -261,9 +321,11 @@ class FedoraAppFinderWindow(QMainWindow):
         self.resize(1240, 800)
 
         self.downloads_dir = downloads_dir or (Path.home() / "Downloads")
+        self.auto_check_updates = auto_check_updates
         self.registry = InstalledAppsRegistry(registry_path)
         self.results: list[SearchResult] = []
         self.current_result: Optional[SearchResult] = None
+        self._current_local_online_probe: Optional[InstalledApp] = None
         self.installed_apps: list[InstalledApp] = []
         self.current_installed: Optional[InstalledApp] = None
 
@@ -273,7 +335,9 @@ class FedoraAppFinderWindow(QMainWindow):
         self._aur_worker: Optional[AurResolveWorker] = None
         self._inspect_worker: Optional[InspectArchiveWorker] = None
         self._inspect_deb_worker: Optional[InspectDebWorker] = None
+        self._local_online_worker: Optional[LocalOnlineCheckWorker] = None
         self._update_check_worker: Optional[UpdateCheckWorker] = None
+        self._single_update_check_worker: Optional[SingleAppUpdateCheckWorker] = None
         self._update_app_worker: Optional[UpdateAppWorker] = None
 
         self._build_ui()
@@ -509,6 +573,19 @@ class FedoraAppFinderWindow(QMainWindow):
         self.options_group.setVisible(False)
         details_layout.addWidget(self.options_group)
 
+        # Online version check status for local files in Downloads
+        self.local_online_status_label = QLabel("")
+        self.local_online_status_label.setWordWrap(True)
+        self.local_online_status_label.setVisible(False)
+        details_layout.addWidget(self.local_online_status_label)
+
+        self.download_latest_btn = QPushButton("Download Latest to Downloads, Build RPM & Install")
+        self.download_latest_btn.setMinimumHeight(36)
+        self.download_latest_btn.setStyleSheet("font-weight: bold; color: #e65100;")
+        self.download_latest_btn.setVisible(False)
+        self.download_latest_btn.clicked.connect(self.on_download_latest_for_local)
+        details_layout.addWidget(self.download_latest_btn)
+
         # --- Fedora Application Menu Integration Options (Enabled by Default!) ---
         self.menu_group = QGroupBox("Fedora Application Menu")
         menu_layout = QVBoxLayout(self.menu_group)
@@ -626,18 +703,33 @@ class FedoraAppFinderWindow(QMainWindow):
         self.inst_update_badge.setWordWrap(True)
         p_layout.addWidget(self.inst_update_badge)
 
+        self.inst_source_label = QLabel("")
+        self.inst_source_label.setWordWrap(True)
+        self.inst_source_label.setStyleSheet("color: gray; font-size: 11px;")
+        self.inst_source_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        p_layout.addWidget(self.inst_source_label)
+
         self.inst_desktop_label = QLabel("")
         self.inst_desktop_label.setWordWrap(True)
         self.inst_desktop_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         p_layout.addWidget(self.inst_desktop_label)
 
-        # Update Action
+        # Update Action & Online Source Config
         self.update_one_btn = QPushButton("Update to Latest Release")
         self.update_one_btn.setMinimumHeight(36)
         self.update_one_btn.setEnabled(False)
         self.update_one_btn.setStyleSheet("font-weight: bold;")
         self.update_one_btn.clicked.connect(self.on_update_selected)
         p_layout.addWidget(self.update_one_btn)
+
+        self.set_source_btn = QPushButton("Set Online Source...")
+        self.set_source_btn.setMinimumHeight(32)
+        self.set_source_btn.setEnabled(False)
+        self.set_source_btn.setToolTip(
+            "Link or override the online update source (download page URL, update feed URL, GitHub owner/repo, or aur:package)"
+        )
+        self.set_source_btn.clicked.connect(self.on_set_online_source)
+        p_layout.addWidget(self.set_source_btn)
 
         # Menu Integration Box (Add / Fix / Remove menu entry after install!)
         inst_menu_box = QGroupBox("Fedora Menu Entry")
@@ -709,7 +801,16 @@ class FedoraAppFinderWindow(QMainWindow):
         self.downloads_btn.setEnabled(not busy)
         self.check_updates_btn.setEnabled(not busy)
         self.install_btn.setEnabled((not busy) and (self.current_result is not None))
+        self.download_latest_btn.setEnabled((not busy) and (self._current_local_online_probe is not None))
         self.update_one_btn.setEnabled((not busy) and (self.current_installed is not None))
+        self.set_source_btn.setEnabled(
+            (not busy)
+            and (self.current_installed is not None)
+            and (
+                self.current_installed.kind
+                not in (ArtifactKind.SNAP.value, ArtifactKind.DNF_PACKAGE.value, ArtifactKind.FLATPAK.value)
+            )
+        )
         has_updates = any(a.update_available for a in self.installed_apps)
         self.update_all_btn.setEnabled((not busy) and has_updates)
         if status:
@@ -817,6 +918,10 @@ class FedoraAppFinderWindow(QMainWindow):
         self.copr_pkg_row.setVisible(False)
         self.archive_info_label.setText("")
         self.options_group.setVisible(False)
+        self._current_local_online_probe = None
+        self.local_online_status_label.setText("")
+        self.local_online_status_label.setVisible(False)
+        self.download_latest_btn.setVisible(False)
 
         is_installable = res.kind not in (ArtifactKind.WEB_PAGE, ArtifactKind.AUR_PACKAGE)
         self.menu_group.setVisible(is_installable)
@@ -899,7 +1004,25 @@ class FedoraAppFinderWindow(QMainWindow):
         ]
         if meta.has_chrome_sandbox:
             lines.append("Electron chrome-sandbox detected (RPM build sets 4755 root:root automatically).")
+        if meta.update_feed_url:
+            lines.append(f"Update feed: {meta.update_feed_url}")
+        elif meta.github_repo:
+            lines.append(f"GitHub repo: {meta.github_repo}")
+        elif meta.homepage_url:
+            lines.append(f"Homepage: {meta.homepage_url}")
         self.archive_info_label.setText("\n".join(lines))
+
+        if self.auto_check_updates and self.current_result.local_path:
+            self._start_local_online_check(
+                app_name=meta.app_name,
+                slug=meta.slug,
+                version=meta.version,
+                kind=ArtifactKind.ARCHIVE,
+                local_path=self.current_result.local_path,
+                homepage_url=meta.homepage_url,
+                github_repo=meta.github_repo,
+                update_feed_url=meta.update_feed_url,
+            )
 
     def _inspect_local_deb(self, path: Path) -> None:
         self._inspect_deb_worker = InspectDebWorker(path)
@@ -916,7 +1039,125 @@ class FedoraAppFinderWindow(QMainWindow):
         ]
         if meta.has_chrome_sandbox:
             lines.append("Electron chrome-sandbox detected (RPM conversion sets 4755 root:root automatically).")
+        if meta.homepage:
+            lines.append(f"Homepage: {meta.homepage}")
         self.archive_info_label.setText("\n".join(lines))
+
+        if self.auto_check_updates and self.current_result.local_path:
+            self._start_local_online_check(
+                app_name=meta.package_name,
+                slug=meta.slug,
+                version=meta.version,
+                kind=ArtifactKind.DEB,
+                local_path=self.current_result.local_path,
+                homepage_url=meta.homepage,
+            )
+
+    def _start_local_online_check(
+        self,
+        app_name: str,
+        slug: str,
+        version: str,
+        kind: ArtifactKind,
+        local_path: Path,
+        homepage_url: str = "",
+        github_repo: str = "",
+        update_feed_url: str = "",
+    ) -> None:
+        self.local_online_status_label.setText("Checking online source for newer version...")
+        self.local_online_status_label.setStyleSheet("color: gray; font-size: 11px;")
+        self.local_online_status_label.setVisible(True)
+        self.download_latest_btn.setVisible(False)
+        self._local_online_worker = LocalOnlineCheckWorker(
+            app_name=app_name,
+            slug=slug,
+            version=version,
+            kind=kind,
+            local_path=local_path,
+            homepage_url=homepage_url,
+            github_repo=github_repo,
+            update_feed_url=update_feed_url,
+        )
+        self._local_online_worker.checked.connect(self._on_local_online_checked)
+        self._local_online_worker.start()
+
+    def _on_local_online_checked(self, probe: object, path_str: str) -> None:
+        if not isinstance(probe, InstalledApp):
+            return
+        if not self.current_result or str(self.current_result.local_path) != path_str:
+            return
+        self._current_local_online_probe = probe
+        if probe.update_available:
+            src = f" via {probe.update_source_label}" if probe.update_source_label else ""
+            self.local_online_status_label.setText(
+                f"Newer version available online: {probe.latest_version}{src} (local file is {probe.version})"
+            )
+            self.local_online_status_label.setStyleSheet("color: #e65100; font-weight: bold;")
+            self.local_online_status_label.setVisible(True)
+            if probe.update_url:
+                self.download_latest_btn.setText(
+                    f"Download Latest ({probe.latest_version}) to Downloads, Build RPM & Install"
+                )
+                self.download_latest_btn.setVisible(True)
+                self.download_latest_btn.setEnabled(not (self._install_worker and self._install_worker.isRunning()))
+        elif probe.update_source_label:
+            self.local_online_status_label.setText(
+                f"Online check ({probe.update_source_label}): Local file ({probe.version}) is up to date."
+            )
+            self.local_online_status_label.setStyleSheet("color: #2e7d32;")
+            self.local_online_status_label.setVisible(True)
+        else:
+            self.local_online_status_label.setText("Online check: No automatic online source detected for this file.")
+            self.local_online_status_label.setStyleSheet("color: gray; font-size: 11px;")
+            self.local_online_status_label.setVisible(True)
+
+    def on_download_latest_for_local(self) -> None:
+        probe = self._current_local_online_probe
+        if not probe or not probe.update_url:
+            return
+        fname = Path(probe.update_url.split("?", 1)[0]).name
+        dl_kind = classify_filename(fname) or ArtifactKind(probe.kind)
+        if dl_kind == ArtifactKind.ARCHIVE:
+            mode = InstallMode.ARCHIVE_RPM
+        elif dl_kind == ArtifactKind.DEB:
+            mode = InstallMode.DEB_RPM
+        else:
+            mode = InstallMode.DEFAULT
+
+        online_res = SearchResult(
+            name=probe.name,
+            source=SourceType.DOWNLOADS,
+            kind=dl_kind,
+            summary=f"Latest release ({probe.latest_version}) downloaded to {self.downloads_dir}",
+            version=probe.latest_version or probe.version,
+            download_url=probe.update_url,
+            homepage_url=probe.homepage_url or None,
+            extra={
+                "repo": probe.github_repo,
+                "aur_pkgbase": probe.aur_pkgbase,
+                "update_feed_url": probe.update_feed_url,
+                "update_source_label": probe.update_source_label,
+            },
+        )
+        add_to_menu = self.add_to_menu_cb.isChecked()
+        menu_cat = self.menu_category_combo.currentText()
+
+        self.set_busy(True, f"Downloading {probe.name} {probe.latest_version} to Downloads, building RPM & installing...")
+        self.append_log(
+            f"--- Downloading latest {probe.name} ({probe.latest_version}) to {self.downloads_dir}, building RPM & installing ---"
+        )
+        self._install_worker = InstallWorker(
+            result=online_res,
+            mode=mode,
+            downloads_dir=self.downloads_dir,
+            add_to_menu=add_to_menu,
+            menu_category=menu_cat,
+        )
+        self._install_worker.log_line.connect(self.append_log)
+        self._install_worker.progress.connect(self._on_progress)
+        self._install_worker.succeeded.connect(self._on_install_success)
+        self._install_worker.failed.connect(self._on_install_error)
+        self._install_worker.start()
 
     def _update_install_button_label(self) -> None:
         res = self.current_result
@@ -1089,6 +1330,8 @@ class FedoraAppFinderWindow(QMainWindow):
         self.append_log(f"SUCCESS: {msg}")
         self.show_in_app_toast(msg, show_updates_btn=isinstance(installed, InstalledApp))
         QMessageBox.information(self, "Success", msg)
+        if isinstance(installed, InstalledApp) and self.auto_check_updates and installed.source == SourceType.DOWNLOADS.value:
+            self._check_single_app_online(installed)
 
     def _on_install_error(self, err: str) -> None:
         self.set_busy(False, "Installation failed.")
@@ -1125,7 +1368,7 @@ class FedoraAppFinderWindow(QMainWindow):
                 bold.setBold(True)
                 item.setFont(3, bold)
                 item.setForeground(3, QColor("#e65100"))
-            elif upd_text == "Up to date":
+            elif upd_text.startswith("Up to date"):
                 item.setForeground(3, QColor("#2e7d32"))
 
             if app.in_menu:
@@ -1155,8 +1398,10 @@ class FedoraAppFinderWindow(QMainWindow):
             self.inst_title.setText("No installed apps tracked yet")
             self.inst_meta.setText("Apps you install via Fedora App Finder (plus discovered Snaps & AppImages) appear here.")
             self.inst_update_badge.setText("")
+            self.inst_source_label.setText("")
             self.inst_desktop_label.setText("")
             self.update_one_btn.setEnabled(False)
+            self.set_source_btn.setEnabled(False)
             self.add_menu_entry_btn.setEnabled(False)
             self.remove_menu_entry_btn.setEnabled(False)
             self.launch_app_btn.setEnabled(False)
@@ -1181,11 +1426,27 @@ class FedoraAppFinderWindow(QMainWindow):
         self.inst_meta.setText("  •  ".join(meta_parts))
 
         if app.update_available:
-            self.inst_update_badge.setText(f"Update available: {app.latest_version} (currently {app.version or 'unknown'})")
+            src_suffix = f" via {app.update_source_label}" if app.update_source_label else ""
+            self.inst_update_badge.setText(
+                f"Update available: {app.latest_version}{src_suffix} (currently {app.version or 'unknown'})"
+            )
             self.inst_update_badge.setStyleSheet("color: #e65100; font-weight: bold;")
         else:
             self.inst_update_badge.setText(app.update_note or "Up to date")
-            self.inst_update_badge.setStyleSheet("color: #2e7d32;")
+            if (app.update_note or "Up to date").startswith("Up to date"):
+                self.inst_update_badge.setStyleSheet("color: #2e7d32;")
+            else:
+                self.inst_update_badge.setStyleSheet("color: #616161;")
+
+        is_native = app.kind in (ArtifactKind.SNAP.value, ArtifactKind.DNF_PACKAGE.value, ArtifactKind.FLATPAK.value)
+        if app.update_source_label:
+            detail = app.update_feed_url or app.github_repo or app.aur_pkgbase or app.homepage_url
+            src_text = f"Online source: {app.update_source_label}" + (f" ({detail})" if detail and detail not in app.update_source_label else "")
+            self.inst_source_label.setText(src_text)
+        elif is_native:
+            self.inst_source_label.setText(f"Online source: {app.source}")
+        else:
+            self.inst_source_label.setText("Online source: Auto-detect on update check (or click 'Set Online Source...')")
 
         if app.desktop_entry_path:
             self.inst_desktop_label.setText(f"Menu entry: {app.desktop_entry_path}")
@@ -1203,9 +1464,79 @@ class FedoraAppFinderWindow(QMainWindow):
         self.remove_menu_entry_btn.setEnabled(
             bool(app.desktop_entry_path and Path(app.desktop_entry_path).parent.resolve() == (Path.home() / ".local/share/applications").resolve())
         )
+
+        is_rpm_build_app = (
+            app.kind in (ArtifactKind.ARCHIVE.value, ArtifactKind.DEB.value, ArtifactKind.UBUNTU_PACKAGE.value)
+            and app.install_mode in (InstallMode.ARCHIVE_RPM.value, InstallMode.DEB_RPM.value, InstallMode.DEFAULT.value)
+        )
+        if is_rpm_build_app:
+            self.update_one_btn.setText("Download Latest to Downloads, Build RPM & Install")
+        else:
+            self.update_one_btn.setText("Update to Latest Release")
+
         self.update_one_btn.setEnabled(True)
+        self.set_source_btn.setEnabled(not is_native)
         self.launch_app_btn.setEnabled(True)
         self.forget_app_btn.setEnabled(True)
+
+    def _check_single_app_online(self, app: InstalledApp) -> None:
+        self.append_log(f"Checking online source for {app.name} ({app.version or 'unknown'})...")
+        self._single_update_check_worker = SingleAppUpdateCheckWorker(self.registry, app)
+        self._single_update_check_worker.checked.connect(self._on_single_app_checked)
+        self._single_update_check_worker.start()
+
+    def _on_single_app_checked(self, updated_app: object) -> None:
+        if not isinstance(updated_app, InstalledApp):
+            return
+        self.refresh_installed_apps_view()
+        if updated_app.update_available:
+            msg = (
+                f"Newer version of {updated_app.name} available online: "
+                f"{updated_app.latest_version} (installed: {updated_app.version})"
+            )
+            self.append_log(f"UPDATE AVAILABLE: {msg}")
+            self.show_in_app_toast(msg, show_updates_btn=True)
+            send_desktop_toast("Fedora App Finder: Update Available", msg)
+        else:
+            self.append_log(f"Online check for {updated_app.name}: {updated_app.update_note}")
+
+    def on_set_online_source(self) -> None:
+        app = self.current_installed
+        if not app:
+            return
+        current_val = (
+            app.update_feed_url
+            or app.github_repo
+            or (f"aur:{app.aur_pkgbase}" if app.aur_pkgbase else "")
+            or app.homepage_url
+        )
+        text, ok = QInputDialog.getText(
+            self,
+            f"Online Update Source for {app.name}",
+            "Enter an online update source to check for newer releases:\n"
+            "• Download page, manifest, or direct URL (https://...)\n"
+            "• GitHub repository (owner/repo or https://github.com/owner/repo)\n"
+            "• Arch AUR package (aur:package-name)\n"
+            "• Leave blank to reset and auto-detect online sources",
+            text=current_val,
+        )
+        if not ok:
+            return
+        try:
+            fields = parse_manual_online_source(text)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Source", str(exc))
+            return
+
+        app.github_repo = fields["github_repo"]
+        app.aur_pkgbase = fields["aur_pkgbase"]
+        app.update_feed_url = fields["update_feed_url"]
+        app.update_source_label = fields["update_source_label"]
+        app.update_url = ""
+        app.update_note = "Checking online source..."
+        self.registry.upsert(app)
+        self.refresh_installed_apps_view()
+        self._check_single_app_online(app)
 
     def on_discover_installed(self) -> None:
         added = self.registry.discover_existing_apps()
@@ -1241,7 +1572,19 @@ class FedoraAppFinderWindow(QMainWindow):
     def on_update_selected(self) -> None:
         if not self.current_installed:
             return
-        self._run_updates([self.current_installed])
+        app = self.current_installed
+        if not app.update_available and (app.update_note or "").startswith("Up to date"):
+            reply = QMessageBox.question(
+                self,
+                "Already Up to Date",
+                f"'{app.name}' ({app.version or 'installed'}) appears to be on the latest version.\n\n"
+                "Re-check online and re-download / rebuild RPM anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self._run_updates([app])
 
     def on_update_all(self) -> None:
         pending = [a for a in self.installed_apps if a.update_available]

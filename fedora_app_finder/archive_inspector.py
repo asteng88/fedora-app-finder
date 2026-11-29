@@ -7,6 +7,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from .models import ArchiveMetadata
 
@@ -36,6 +37,196 @@ def sanitize_rpm_version(raw: str) -> str:
         return m.group(1)
     cleaned = re.sub(r"[^0-9A-Za-z._~]", ".", v).strip(".")
     return cleaned or "1.0.0"
+
+
+_PLACEHOLDER_HOSTS = {"example.com", "www.example.com", "localhost", "127.0.0.1", "0.0.0.0"}
+
+
+def _is_valid_public_url(url: str) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u.startswith(("http://", "https://")) or "{{" in u or "*" in u:
+        return False
+    host = (urlparse(u).hostname or "").lower()
+    if not host or host in _PLACEHOLDER_HOSTS or host.endswith(".local"):
+        return False
+    return True
+
+
+def parse_github_repo_from_url(url: str) -> str:
+    """Extracts 'owner/repo' from a GitHub URL (HTTPS, git+https, or shorthand)."""
+    if not url or not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if raw.startswith("git+"):
+        raw = raw[4:]
+    m = re.match(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*|#.*|\?.*)?$", raw)
+    if m:
+        owner, repo = m.group(1), m.group(2)
+        if owner.lower() not in ("features", "topics", "orgs", "sponsors", "settings", "explore"):
+            return f"{owner}/{repo}"
+    return ""
+
+
+def parse_app_update_yml(text: str) -> tuple[str, str]:
+    """
+    Parses an electron-updater `app-update.yml` file without external YAML deps.
+    Returns (update_feed_url, github_repo).
+    """
+    fields: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        fields[k.strip().lower()] = v.strip().strip("'\"")
+
+    provider = fields.get("provider", "").lower()
+    feed_url = ""
+    github_repo = ""
+
+    if provider == "github":
+        owner = fields.get("owner", "")
+        repo = fields.get("repo", "")
+        if owner and repo:
+            github_repo = f"{owner}/{repo}"
+    elif fields.get("url") and _is_valid_public_url(fields["url"]):
+        feed_url = fields["url"]
+
+    return feed_url, github_repo
+
+
+def _extract_pkg_json_urls(pkg: dict) -> tuple[str, str]:
+    homepage = ""
+    github_repo = ""
+    raw_home = pkg.get("homepage")
+    if isinstance(raw_home, str) and _is_valid_public_url(raw_home):
+        homepage = raw_home.strip()
+        gh = parse_github_repo_from_url(homepage)
+        if gh:
+            github_repo = gh
+
+    repo_field = pkg.get("repository")
+    repo_url = ""
+    if isinstance(repo_field, str):
+        repo_url = repo_field
+    elif isinstance(repo_field, dict) and isinstance(repo_field.get("url"), str):
+        repo_url = repo_field["url"]
+    if repo_url:
+        gh = parse_github_repo_from_url(repo_url)
+        if gh:
+            github_repo = gh
+        if not homepage and _is_valid_public_url(repo_url):
+            homepage = repo_url.strip()
+
+    return homepage, github_repo
+
+
+def _extract_product_json_urls(prod: dict) -> tuple[str, str]:
+    homepage = ""
+    update_feed = ""
+    upd = prod.get("updateUrl")
+    if isinstance(upd, str) and _is_valid_public_url(upd):
+        update_feed = upd.strip()
+
+    for key in ("downloadUrl", "homepageUrl", "releaseNotesUrl", "documentationUrl", "supportUrl"):
+        val = prod.get(key)
+        if isinstance(val, str) and _is_valid_public_url(val):
+            parsed = urlparse(val)
+            homepage = f"{parsed.scheme}://{parsed.netloc}"
+            break
+
+    # Fallback: scan string values for an official non-third-party homepage URL
+    if not homepage:
+        skip_hosts = {
+            "github.com",
+            "raw.githubusercontent.com",
+            "avatars.githubusercontent.com",
+            "nodejs.org",
+            "open-vsx.org",
+            "aka.ms",
+            "gh.io",
+            "portal.azure.com",
+            "accounts.google.com",
+            "login.microsoftonline.com",
+            "one.google.com",
+        }
+        try:
+            blob = json.dumps(prod)
+            for u in re.findall(r"https?://[^\s\"'<>\\]+", blob):
+                if not _is_valid_public_url(u):
+                    continue
+                parsed = urlparse(u)
+                host = (parsed.hostname or "").lower()
+                if host in skip_hosts or host.endswith((".vscode-cdn.net", ".vsassets.io", ".githubusercontent.com")):
+                    continue
+                if any(tok in u.lower() for tok in ("/changelog", "/docs", "/download", "/support")):
+                    homepage = f"{parsed.scheme}://{parsed.netloc}"
+                    break
+        except Exception:
+            pass
+
+    return homepage, update_feed
+
+
+def inspect_installed_dir_metadata(install_dir: Path) -> dict[str, str]:
+    """Quickly extracts online update hints (update_feed_url, github_repo, homepage_url) from an installed directory."""
+    result: dict[str, str] = {"update_feed_url": "", "github_repo": "", "homepage_url": ""}
+    if not install_dir.is_dir():
+        return result
+
+    for rel in ("resources/app-update.yml", "app-update.yml"):
+        p = install_dir / rel
+        if p.is_file():
+            try:
+                feed, gh = parse_app_update_yml(p.read_text(encoding="utf-8", errors="replace"))
+                if feed:
+                    result["update_feed_url"] = feed
+                if gh:
+                    result["github_repo"] = gh
+                break
+            except Exception:
+                pass
+
+    prod_path = install_dir / "resources/app/product.json"
+    if prod_path.is_file():
+        try:
+            prod = json.loads(prod_path.read_text(encoding="utf-8", errors="replace"))
+            home, feed = _extract_product_json_urls(prod)
+            if home and not result["homepage_url"]:
+                result["homepage_url"] = home
+            if feed and not result["update_feed_url"]:
+                result["update_feed_url"] = feed
+        except Exception:
+            pass
+
+    pkg_path = install_dir / "resources/app/package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+            home, gh = _extract_pkg_json_urls(pkg)
+            if home and not result["homepage_url"]:
+                result["homepage_url"] = home
+            if gh and not result["github_repo"]:
+                result["github_repo"] = gh
+        except Exception:
+            pass
+
+    asar_path = install_dir / "resources/app.asar"
+    if asar_path.is_file() and (not result["homepage_url"] or not result["github_repo"]):
+        try:
+            raw = extract_asar_entry(asar_path, "package.json")
+            pkg = json.loads(raw.decode("utf-8", errors="replace"))
+            home, gh = _extract_pkg_json_urls(pkg)
+            if home and not result["homepage_url"]:
+                result["homepage_url"] = home
+            if gh and not result["github_repo"]:
+                result["github_repo"] = gh
+        except Exception:
+            pass
+
+    return result
 
 
 def _strip_archive_suffix(filename: str) -> str:
@@ -232,6 +423,9 @@ def _analyze_entries(
     asar_relpath: Optional[str] = None
     asar_icon_entry: Optional[str] = None
     chrome_sandbox_relpath: Optional[str] = None
+    homepage_url = ""
+    github_repo = ""
+    update_feed_url = ""
 
     # Check filename for version fallback
     m_ver = re.search(r"(\d+\.\d+(?:\.\d+)?)", archive_path.name)
@@ -240,10 +434,24 @@ def _analyze_entries(
 
     rel_files = {rel for rel, is_file, _, _ in entries if is_file}
 
-    # 1. Detect Electron chrome-sandbox
+    # 1. Detect Electron chrome-sandbox & app-update.yml
     for candidate in ("chrome-sandbox", "bin/chrome-sandbox"):
         if candidate in rel_files:
             chrome_sandbox_relpath = candidate
+            break
+
+    for upd_candidate in ("resources/app-update.yml", "app-update.yml"):
+        if upd_candidate in rel_files:
+            raw = read_member(upd_candidate)
+            if raw:
+                try:
+                    feed, gh = parse_app_update_yml(raw.decode("utf-8", errors="replace"))
+                    if feed:
+                        update_feed_url = feed
+                    if gh:
+                        github_repo = gh
+                except Exception:
+                    pass
             break
 
     # 2. Check VS Code / Electron product.json & package.json
@@ -261,6 +469,11 @@ def _analyze_entries(
                     url_scheme = str(prod["urlProtocol"])
                 if prod.get("applicationName"):
                     desktop_name = str(prod["applicationName"])
+                p_home, p_feed = _extract_product_json_urls(prod)
+                if p_home and not homepage_url:
+                    homepage_url = p_home
+                if p_feed and not update_feed_url:
+                    update_feed_url = p_feed
             except Exception:
                 pass
 
@@ -275,6 +488,11 @@ def _analyze_entries(
                     summary = str(pkg["description"])
                 if pkg.get("desktopName"):
                     desktop_name = str(pkg["desktopName"]).removesuffix(".desktop")
+                p_home, p_gh = _extract_pkg_json_urls(pkg)
+                if p_home and not homepage_url:
+                    homepage_url = p_home
+                if p_gh and not github_repo:
+                    github_repo = p_gh
             except Exception:
                 pass
 
@@ -290,6 +508,11 @@ def _analyze_entries(
                 summary = str(pkg_json["description"])
             if not url_scheme and pkg_json.get("name"):
                 url_scheme = slugify(str(pkg_json["name"]))
+            p_home, p_gh = _extract_pkg_json_urls(pkg_json)
+            if p_home and not homepage_url:
+                homepage_url = p_home
+            if p_gh and not github_repo:
+                github_repo = p_gh
         if icon_entry:
             asar_icon_entry = icon_entry
 
@@ -377,4 +600,7 @@ def _analyze_entries(
         url_scheme=url_scheme,
         desktop_name=desktop_name or slug,
         all_executables=all_execs,
+        homepage_url=homepage_url,
+        github_repo=github_repo,
+        update_feed_url=update_feed_url,
     )
